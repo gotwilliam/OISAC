@@ -1,0 +1,189 @@
+// ===== shared helpers =====
+let BORD=null;
+const borderP=fetch('borders.geojson').then(r=>r.json()).then(g=>BORD=g).catch(()=>{});
+const REF='https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}';
+const BASE='https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+const US_B=[[[24,-125.5],[50,-66]],[[51,-170],[72,-129]],[[18.5,-161],[22.5,-154]]];
+function mkMap(id,view,zoom,labels){const m=L.map(id,{worldCopyJump:true}).setView(view,zoom);m.setMinZoom(2);m.setMaxZoom(10);
+ m.createPane('bp').style.zIndex=150;
+ borderP.then(()=>BORD&&L.geoJSON(BORD,{pane:'bp',style:{color:'#2f7f8a',weight:.8,fillColor:'#0b1d24',fillOpacity:1},interactive:false}).addTo(m));
+ if(labels){m.createPane('lab').style.zIndex=250;m.getPane('lab').style.pointerEvents='none';L.tileLayer(REF,{pane:'lab',maxZoom:10,attribution:'Labels: Esri, HERE, Garmin, © OpenStreetMap contributors'}).addTo(m)}
+ return m}
+const fmtAgo=ts=>{const m=(Date.now()/1000-ts)/60;return m<60?Math.round(m)+'m ago':m<1440?Math.round(m/60)+'h ago':Math.round(m/1440)+'d ago'};
+const vbadge=s=>`<span class="vt ${s.status}">${s.status==='VERIFIED'?s.n+' OUTLETS':s.status==='GOVERNMENT'?'GOVERNMENT SOURCE':s.status==='DEVELOPING'?'2 OUTLETS':'1 OUTLET'}</span>`;
+function newsLi(c,idp){return `<li id="${idp||'nw'}-${c.ts|0}"><div class="t">${vbadge(c)}<b>${esc(c.title)}</b></div><div class="src">${c.sources.map(s=>link(s.url,s.name)).join(' · ')} · ${fmtAgo(c.ts)}${c.geo?' · '+esc(c.geo.place):''}${c.geo?` · <a href="#" data-ll="${c.geo.lat},${c.geo.lon}">show on map</a>`:''}</div></li>`}
+
+// ===== news data =====
+let NEWS=null,nwFilter={VERIFIED:1,GOVERNMENT:1,DEVELOPING:0,SINGLE:0};
+const nwLayer=L.layerGroup();
+(function(){const l=document.createElement('label');l.innerHTML='<input type="checkbox" data-k="nw">Verified news';$('layers').appendChild(l);LAYERS.push(['nw','Verified news',nwLayer,0])})();
+async function loadNews(){try{const d=await J(API+'/api/news');if(!d.ok)throw 0;NEWS=d;
+ const ok=d.items.filter(i=>i.status==='VERIFIED'||i.status==='GOVERNMENT');
+ nwLayer.clearLayers();ok.filter(i=>i.geo).forEach(i=>{const g=i.geo;L.circleMarker([g.lat,g.lon],{radius:5,color:'#ffffff',weight:1.5,fillColor:'#ffffff',fillOpacity:.35}).bindPopup(`<b>${esc(i.title)}</b><br>${i.status==='GOVERNMENT'?'Government source':i.n+' outlets'} · ${fmtAgo(i.ts)}<br>${i.sources.slice(0,3).map(s=>link(s.url,s.name)).join(' · ')}`).addTo(nwLayer)});
+ // update conflict markers: pulse + news line
+ const today=Date.now()/1000-86400;
+ CONFLICTS.forEach(c=>{const hits=ok.filter(i=>i.geo&&i.geo.conflict===c.id&&i.ts>=today);const li=document.getElementById('cf-'+c.id);if(li){li.querySelector('.nwx')?.remove();if(hits.length)li.querySelector('.cfx').insertAdjacentHTML('afterbegin',`<div class="nwx"><span class="vt VERIFIED">${hits.length} VERIFIED IN 24H</span> ${esc(hits[0].title)}<br></div>`)}
+  const m=window.cfMk&&window.cfMk[c.id];if(m&&m._path){m._path.classList.toggle('pulse',hits.length>0)}});
+ ok.slice(0,3).forEach(i=>ticker.push(['NEWS',i.title.slice(0,100),false]));renderTicker();
+ renderNews();if(CM.on)cmNews();if(window.beNews)beNews()}catch(e){$('nw').innerHTML='<li class="empty">News feeds unavailable</li>'}}
+function renderNews(){if(!NEWS)return;
+ $('nw-f').innerHTML=[['VERIFIED','VERIFIED 3+'],['GOVERNMENT','GOVERNMENT'],['DEVELOPING','2 OUTLETS'],['SINGLE','1 OUTLET']].map(([k,t])=>`<button data-k="${k}" class="${nwFilter[k]?'on':''}">${t} (${NEWS.items.filter(i=>i.status===k).length})</button>`).join('');
+ const it=NEWS.items.filter(i=>nwFilter[i.status]);
+ $('nw-n').textContent=`${NEWS.feeds_ok.length} of ${NEWS.feeds_all.length} feeds reporting, last 48 hours. Stories are grouped by headline similarity; verification counts distinct outlets. Government items come straight from the issuing body.`;
+ $('nw').innerHTML=it.slice(0,120).map(c=>newsLi(c)).join('')||'<li class="empty">No items for this filter</li>'}
+$('nw-f').onclick=e=>{const b=e.target.closest('button');if(!b)return;nwFilter[b.dataset.k]^=1;renderNews()};
+function showOnMap(ll){const[a,b]=ll.split(',').map(Number);document.querySelector('#tabs button[data-t="all"]').click();layerOn('nw');setTimeout(()=>{map.invalidateSize();map.flyTo([a,b],5,{duration:.8});document.getElementById('map').scrollIntoView({behavior:'smooth',block:'center'})},100)}
+document.addEventListener('click',e=>{const a=e.target.closest('a[data-ll]');if(a){e.preventDefault();showOnMap(a.dataset.ll)}});
+
+// ===== combat maps =====
+const THEATERS=[
+{id:'ukraine',n:'Ukraine',c:[48.6,35.5],z:6,cf:'ukraine',live:true,info:'War day about 1,760. Heaviest fighting reported at Pokrovsk and Kostiantynivka; Ukraine striking Crimea logistics; Russia hitting the grid.',
+ loc:[['Pokrovsk',48.28,37.18,'Heaviest clashes reported'],['Kostiantynivka',48.53,37.71,'Heaviest clashes reported'],['Kerch Bridge',45.31,36.51,'Struck again, Dec 2026'],['Sulina (Romania)',45.16,29.65,'Drones reported over Romanian waters Dec 18'],['Kyiv',50.45,30.52,'Car bombing killed a military commander']],
+ links:[['ISW daily assessment','https://understandingwar.org/research/russia-ukraine/russian-offensive-campaign-assessment-december-19-2026/'],['DeepState map','https://deepstatemap.live'],['Ukrinform front report','https://www.ukrinform.net/rubric-ato']]},
+{id:'iran',n:'Iran / Strait of Hormuz',c:[27.5,53],z:6,cf:'iran',info:'Hormuz restricted, day 296 of the war. US blockade of Iran since Apr 13. Record 8 tankers hit Dec 17–18. No open dataset of front lines exists for this theater, so none is drawn.',
+ loc:[['Strait of Hormuz',26.6,56.3,'Traffic about 10% of normal'],['Fujairah (UAE)',25.12,56.33,'Attacks widened to Oman and Fujairah'],['Basra (Iraq)',30.5,47.8,'Pumping halted by drone strike Dec 20'],['Bandar Abbas',27.18,56.27,'Iranian port on the strait'],['Kharg Island',29.23,50.31,'Iranian oil export terminal']],
+ links:[['Reuters: tanker attacks','https://www.reuters.com/business/energy/iran-hits-least-eight-oil-tankers-day-sources-say-2026-12-17/'],['Hormuz traffic tracker','https://hormuz.now/faq'],['Al Jazeera on shipping','https://www.aljazeera.com/news/2026/12/19/iran-targets-ship-to-ship-transfers-can-it-drive-down-hormuz-shipping']]},
+{id:'gaza',n:'Gaza and Lebanon',c:[32.2,35.2],z:8,cf:'gaza',info:'Gaza ceasefire since Oct 10, 2025 with continuing strikes. Israeli forces hold behind the Yellow Line; the exact line is not drawn because no open dataset exists. Lebanon ceasefire since Apr 16 is contested; UNIFIL phased withdrawal begins Dec 31.',
+ loc:[['Rafah',31.29,34.25,'Stabilization force of about 500 expected in January'],['Gaza City',31.5,34.47,''],['Khan Younis',31.34,34.3,''],['South Lebanon',33.2,35.4,'Israeli strikes continue'],['Bekaa Valley',33.85,35.95,'Israeli strikes continue'],['Beirut',33.89,35.5,'Hezbollah rally Dec 20']],
+ links:[['AP, Dec 20','https://apnews.com/article/mideast-jordan-church-attack-gaza-israel-eisenkot-december-20-2026-0efe534fcfd665b91bb13676cf8f85ee'],['Critical Threats','https://www.criticalthreats.org']]},
+{id:'sudan',n:'Sudan',c:[13.5,29],z:5,cf:'sudan',info:'Army pushing in Kordofan; El Obeid under pressure and drone strikes; drone attacks on Khartoum. About 383,000 displaced from Kordofan. Control lines are not drawn: no open dataset.',
+ loc:[['El Obeid',13.18,30.22,'Under pressure and drone strikes'],['Khartoum',15.5,32.56,'Drone attacks'],['Kordofan',12,29.5,'Army offensive; 383,000 displaced'],['Darfur',13.5,25,'']],
+ links:[['Fides','https://www.fides.org/en/news/78047'],['Sudan Media Forum','https://sudanmediaforum.org/wp-content/uploads/2026/12/Sudans-War_-32-Civilian-Lives-Lost-Every-Day-_-14-December-2026-2.pdf']]},
+{id:'yemen',n:'Yemen and Red Sea',c:[16,44],z:6,cf:'yemen',info:'Saudi-led strikes on Sanaa; Houthi missiles and drones at Riyadh and Jazan; battle for Taiz since Dec 10; drone on Aden killed 4 on Dec 12.',
+ loc:[['Sanaa',15.35,44.2,'Saudi-led strikes'],['Taiz',13.58,44.02,'Battle since Dec 10'],['Aden',12.8,45.03,'Drone strike killed 4 on Dec 12'],['Jazan (Saudi)',16.9,42.55,'Houthi missiles and drones'],['Riyadh',24.7,46.7,'Targeted by Houthi launches']],
+ links:[['AP, Dec 15','https://apnews.com/article/saudi-arabia-yemen-houthis-strait-hormuz-december-15-2026-eb82c77adf0e1bda46ce251a1779ed60']]},
+{id:'myanmar',n:'Myanmar',c:[21.5,96],z:6,cf:'myanmar',info:'ACLED calls it the most fragmented conflict, with 50+ armed groups and about 11,800 fatalities in its 2026 report. No open control-line dataset is loaded.',loc:[],links:[['ACLED report coverage','https://www.thehindu.com/news/international/political-violence-surges-16-in-2026-exposes-14-billion-people-to-conflict-acled/article71814551.ece']]},
+{id:'drc',n:'DR Congo (east)',c:[-1.5,28.8],z:6,cf:'drc',info:'M23 and ADF fighting in the east. ADF, linked to the Islamic State group, attacked worshippers at Komanda in July 2025 (at least 38 killed).',loc:[['Goma',-1.68,29.22,'M23 area'],['Komanda',1.35,29.78,'ADF attack on vigil, Jul 2025']],links:[['CFR tracker','https://www.cfr.org/global-conflict-tracker/dashboard']]}];
+const CM={on:false,map:null,layer:null,cur:null};
+const cmCol={occupied:'#ff4a3d',liberated:'#2bff88',unknown:'#8a9aa0'};
+async function cmSelect(id){const t=THEATERS.find(x=>x.id===id);CM.cur=t;
+ [...$('cm-f').children].forEach(b=>b.classList.toggle('on',b.dataset.id===id));
+ if(!CM.map){CM.map=mkMap('cmap',t.c,t.z,true);CM.layer=L.layerGroup().addTo(CM.map)}
+ CM.map.invalidateSize();CM.map.setView(t.c,t.z);CM.layer.clearLayers();
+ let leg='';
+ if(t.live){leg='Loading front line...';try{const d=await J(API+'/api/frontline/ukraine');if(!d.ok)throw 0;
+   const order={unknown:0,liberated:1,occupied:2};d.polys.sort((a,b)=>order[a.kind]-order[b.kind]).forEach(p=>{L.polygon(p.c.map(r=>r.map(q=>[q[1],q[0]])),{color:cmCol[p.kind],weight:p.kind==='occupied'?1.2:1,fillColor:cmCol[p.kind],fillOpacity:p.kind==='occupied'?.22:.3}).bindPopup(esc(p.name)).addTo(CM.layer)});
+   d.points.forEach(p=>{if(p.kind==='attack')L.marker(p.ll,{icon:L.divIcon({className:'',html:'<div style="color:#ffae2b;font-size:16px;text-shadow:0 0 3px #000">&#10148;</div>',iconSize:[16,16]})}).bindPopup('Direction of attack<br><small>'+esc(p.name)+'</small>').addTo(CM.layer);else L.circleMarker(p.ll,{radius:4,color:'#4aa8ff',weight:1,fillOpacity:.6}).bindPopup(esc(p.name)).addTo(CM.layer)});
+   leg=`<span style="color:#ff4a3d">Red</span> occupied territory (the edge is the front line), <span style="color:#2bff88">green</span> liberated, gray unknown status, orange arrows direction of attack, blue dots units. Source: DeepState, an independent Ukrainian open-source project, as of ${esc(d.asof||'')}. Not a government source; cross-check with ISW.`}catch(e){leg='Front-line feed unavailable right now.'}}
+ else leg='No open front-line dataset exists for this theater, so no line is drawn. Pins show reported locations from the sources listed.';
+ t.loc.forEach(l=>L.circleMarker([l[1],l[2]],{radius:6,color:'#ffae2b',weight:2,fillColor:'#ffae2b',fillOpacity:.4}).bindPopup(`<b>${esc(l[0])}</b><br>${esc(l[3])}`).addTo(CM.layer));
+ const cf=CONFLICTS.find(c=>c.id===t.cf);
+ $('cm-leg').innerHTML=leg;
+ $('cm-info').innerHTML=`<div class="cmi"><h3>${esc(t.n)}</h3><p><span class="st ${cf.s}">${cf.s.toUpperCase()}</span> ${TN[cf.t]} · since ${esc(cf.since)}</p><p>${esc(t.info)}</p><p>${t.links.map(l=>link(l[1],l[0])).join(' · ')}</p></div>`;
+ cmNews()}
+function cmNews(){if(!NEWS||!CM.cur)return;const it=NEWS.items.filter(i=>i.geo&&i.geo.conflict===CM.cur.cf&&(i.status==='VERIFIED'||i.status==='GOVERNMENT'||i.status==='DEVELOPING')).slice(0,15);
+ $('cm-news').innerHTML=it.map(c=>newsLi(c,'cm')).join('')||'<li class="empty">No multi-outlet reports in the last 48 hours</li>'}
+$('cm-f').innerHTML=THEATERS.map(t=>`<button data-id="${t.id}">${t.n.toUpperCase()}</button>`).join('');
+$('cm-f').onclick=e=>{const b=e.target.closest('button');if(b)cmSelect(b.dataset.id)};
+
+// ===== Blind Eye =====
+const OD='https://www.opendoorsus.org/persecution/trends',USC='https://www.uscirf.gov/sites/default/files/2026-03/USCIRF%202026%20Annual%20Report%20Nigeria.pdf';
+const BE_INC=[
+{d:'Jun 2025',p:'Yelwata, Benue (Nigeria)',ll:[7.85,8.75],k:'about 200 to 258',w:'Fulani militants attacked displaced Christians at a Catholic mission over about four hours.',v:'GOV',s:[['USCIRF (US government commission)',USC],['Open Doors Hong Kong','https://www.opendoors.org.hk/en-hk/news/wwl2026-overview']]},
+{d:'Mar 2025',p:'Plateau State (Nigeria)',ll:[9.2,9.2],k:'at least 52',w:'Fulani militants attacked Christian villages and forced many to flee.',v:'GOV',s:[['USCIRF',USC]]},
+{d:'Sep 2025',p:'Enugu State (Nigeria)',ll:[6.45,7.5],k:'1 (priest)',w:'Father Matthew Eya shot dead in his vehicle by gunmen on a motorcycle.',v:'GOV',s:[['USCIRF 2026 report','https://www.uscirf.gov/sites/default/files/2026-08/USCIRF_2026_AR.pdf']]},
+{d:'Oct 2025',p:'Kaduna State (Nigeria)',ll:[10.5,7.45],k:'1 (pastor), 20 abducted',w:'Militants killed Rev. Yahaya Kambasaya and abducted 20 other Christians.',v:'GOV',s:[['USCIRF',USC]]},
+{d:'Sep 2025',p:'Kwara State (Nigeria)',ll:[8.5,4.6],k:'1 (pastor)',w:'Pastor James Issa kidnapped and killed despite a ransom being paid.',v:'GOV',s:[['USCIRF',USC]]},
+{d:'Dec 2–6, 2026',p:'Barkin Ladi, Plateau (Nigeria)',ll:[9.53,8.9],k:'106 (reported)',w:'Attacks by Fulani militia reported to have killed 106 Christians and displaced thousands.',v:'ONE',s:[['Christian Post via MSN','https://www.msn.com/en-us/news/other/7-countries-where-christians-faced-severe-persecution-in-2026/ar-AA2jZX7E']]},
+{d:'Dec 11, 2026',p:'Mama, Nasarawa (Nigeria)',ll:[8.5,8.3],k:'6 (reported)',w:'Rev. Bitrus Anyiza of St. John\'s Anglican Church killed with five others, attributed to Fulani assailants by a church member.',v:'ONE',s:[['Christian Post via MSN','https://www.msn.com/en-us/news/other/7-countries-where-christians-faced-severe-persecution-in-2026/ar-AA2jZX7E']]},
+{d:'Jul 2025',p:'Komanda, Ituri (DR Congo)',ll:[1.35,29.78],k:'at least 38',w:'ADF, linked to the Islamic State group, attacked worshippers at a midnight vigil.',v:'ONE',s:[['Open Doors advocacy report','https://media.opendoorsuk.org/document/pdf/WWL-2026-Advocacy-Report.pdf']]},
+{d:'Jun 22, 2025',p:'Mar Elias Church, Damascus (Syria)',ll:[33.51,36.29],k:'22 to 25',w:'Suicide bombing during a service; 63 wounded. Counts differ between sources.',v:'TWO',s:[['Open Doors US',OD],['Christian Post via MSN','https://www.msn.com/en-us/news/other/7-countries-where-christians-faced-severe-persecution-in-2026/ar-AA2jZX7E']]},
+{d:'2023–2025',p:'Khartoum and Omdurman (Sudan)',ll:[15.55,32.5],k:'n/a',w:'RSF destroyed the Sudan Presbyterian Evangelical Church, the Anglican Cathedral, Gereif West Bible School and an Omdurman church; the army later bulldozed a Pentecostal complex.',v:'TWO',s:[['Open Doors advocacy report','https://media.opendoorsuk.org/document/pdf/WWL-2026-Advocacy-Report.pdf'],['Christianity Today','https://www.christianitytoday.com/2026/01/christian-persecution-2026-countries-open-doors-watch-list/']]},
+{d:'WWL 2026 period',p:'Burkina Faso',ll:[12.4,-1.5],k:'at least 150',w:'More than 100 churches or Christian properties destroyed or closed by militant Islamist activity.',v:'TWO',s:[['Open Doors advocacy report','https://media.opendoorsuk.org/document/pdf/WWL-2026-Advocacy-Report.pdf'],['Christianity Today','https://www.christianitytoday.com/2026/01/christian-persecution-2026-countries-open-doors-watch-list/']]}];
+const vlab={GOV:['GOVERNMENT-VERIFIED','VERIFIED'],TWO:['2 SOURCES','DEVELOPING'],ONE:['1 SOURCE, UNVERIFIED','SINGLE']};
+const BE_T=[
+['Nigeria','7 / 89','3,490','Fulani militants, Boko Haram (JAS), ISWAP, other extremist groups; USCIRF says nonstate actors commit most violations and victims include Muslims too','Open Doors; USCIRF'],
+['Sudan','4 / 92','n/a','Both the army and the RSF; hundreds of churches damaged','Open Doors; Christianity Today'],
+['Somalia','2 / 94','n/a','Islamist militancy (al-Shabaab) in a long conflict','Open Doors'],
+['Mali','15 / max violence score','n/a','Militant Islamist groups; attacks on churches and forced displacement outside Bamako','Open Doors'],
+['Burkina Faso','16','150','Militant Islamist groups; 100+ churches or properties destroyed or closed','Open Doors'],
+['DR Congo','29','339','ADF (Islamic State-linked) in North Kivu, Ituri, South Kivu','Open Doors; Christianity Today'],
+['Niger','26','n/a','Among the most prominent for church-property attacks','Christianity Today'],
+['Syria','6 / 90','27','Violence after the change of government; Damascus church bombing, Jun 2025','Open Doors'],
+['China','17','n/a','State restrictions; about 1,000 church properties attacked or closed','Open Doors'],
+['Others on the list','','','Eritrea 5, Yemen 3, Pakistan 8, Libya 9, Iran 10, Afghanistan 11, India 12, Myanmar 14, CAR 22, Mexico 30, Ethiopia 36, Cameroon 37, Mozambique 39, Chad 48; killings not itemized here','Open Doors WWL 2026']];
+function hbars(id,rows,max,unit){$(id).innerHTML=rows.map(r=>`<div class="hb"><span class="l">${esc(r[0])}</span><span class="b"><i style="width:${Math.max(2,r[1]/max*100)}%;${r[2]?'background:'+r[2]:''}"></i></span><span class="v">${r[1].toLocaleString()}</span></div>`).join('')}
+const BE={map:null,done:false};
+function blindInit(){if(BE.done){BE.map.invalidateSize();return}BE.done=true;
+ $('be-k').innerHTML=[['4,849','Christians killed for their faith, WWL 2026 period (Oct 2024 to Sep 2025)'],['3,490','of them in Nigeria (about 72%)'],['93%','in sub-Saharan Africa (4,491)'],['3,632','church properties attacked or closed (down from 7,679)'],['224,129','forced from their homes'],['388 million','face high levels of persecution']].map(k=>`<div><b>${k[0]}</b><span>${k[1]}</span></div>`).join('');
+ BE.map=mkMap('bmap',[8,10],4,true);
+ BE_INC.forEach((x,i)=>{const col=x.v==='GOV'?'#ff4a3d':x.v==='TWO'?'#ffae2b':'#8a9aa0';L.circleMarker(x.ll,{radius:8,color:col,weight:2,fillColor:col,fillOpacity:.4}).bindPopup(`<b>${esc(x.p)}</b> · ${esc(x.d)}<br>Killed: ${esc(x.k)}<br>${esc(x.w)}<br><a href="#" onclick="document.getElementById('be-${i}').scrollIntoView({block:'center'});return false" style="color:#2bff88">Show in list ↓</a>`).on('click',()=>{const e=$('be-'+i);e.scrollIntoView({block:'center',behavior:'smooth'});e.classList.add('flash');setTimeout(()=>e.classList.remove('flash'),5000)}).addTo(BE.map)});
+ $('be-i').innerHTML=BE_INC.map((x,i)=>`<li id="be-${i}"><div class="t"><span class="vt ${vlab[x.v][1]}">${vlab[x.v][0]}</span><b>${esc(x.p)}</b> <small>${esc(x.d)} · killed: ${esc(x.k)}</small></div><div>${esc(x.w)}</div><div class="src">${x.s.map(s=>link(s[1],s[0])).join(' · ')}</div></li>`).join('');
+ hbars('be-c1',[['Nigeria',3490],['DR Congo',339],['Burkina Faso',150],['Syria',27],['All others',843,'#8a9aa0']],3490);
+ hbars('be-c2',[['Apr 6',1402],['Jun 30',2550],['Aug 31',3083],['Oct 28 (low)',3506]],3600);
+ hbars('be-c3',[['WWL 2025',7679,'#8a9aa0'],['WWL 2026',3632]],7679);
+ $('be-c2').insertAdjacentHTML('beforeend','<div class="note">Intersociety is an advocacy group; its counts are unverified and its upper estimate for Oct 28 is 4,300. '+link('https://www.mediajury.org/topics/intersociety-says-3-083-christians-were-killed-for-their-faith-in-nigeria-in-eight-months','Media Jury review')+'</div>');
+ $('be-c3').insertAdjacentHTML('beforeend','<div class="note">China accounts for about 1,000 of the 2026 figure; Nigeria, China and Niger lead. '+link('https://www.christianitytoday.com/2026/01/christian-persecution-2026-countries-open-doors-watch-list/','Christianity Today')+'</div>');
+ $('be-t').innerHTML='<tr><th>Country</th><th>WWL rank / score</th><th>Killed</th><th>Perpetrators as attributed</th><th>Source</th></tr>'+BE_T.map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('');
+ $('be-cav').innerHTML='Reading these numbers: Open Doors counts Christians killed because of their faith and is an advocacy organization; USCIRF is a US government commission and says '+link(USC,'nonstate actors commit most violations in Nigeria and victims include Muslims, Christians and others')+'. Experts dispute root causes (farmer-herder land conflict, banditry, jihadist insurgency, religion) according to '+link('https://www.christianitytoday.com/2026/01/christian-persecution-2026-countries-open-doors-watch-list/','Christianity Today')+'. USCIRF estimates about 53,000 Nigerian civilians killed in targeted violence since 2009, about 21,000 in the last five years, across all faiths. Open Doors names Islamic oppression as the main driver in most African countries listed; India, China and North Korea are driven by other ideologies or the state.';
+ beNews()}
+window.beNews=function(){if(!NEWS||!$('be-n'))return;const re=/church|christian|pastor|priest|clergy|bishop|worshipp|missionar/i;const it=NEWS.items.filter(i=>re.test(i.title)).slice(0,12);
+ $('be-n').innerHTML=it.map(c=>newsLi(c,'bn')).join('')||'<li class="empty">No church or Christian-related stories in the last 48 hours from the monitored outlets</li>'};
+
+// ===== Sources tab =====
+function srcInit(){const G=[
+['Verification rule',null,'A story is VERIFIED when 3 or more distinct outlets report it. Items from a government or intergovernmental body (UN, UK Government, US Department of Defense, White House) are marked GOVERNMENT SOURCE and accepted at the origin. Stories with 1 or 2 outlets are shown only when you turn those filters on. Curated entries (conflicts, Blind Eye) show their source count on each row.'],
+['News outlets',(NEWS?NEWS.feeds_all.filter(n=>!NEWS.gov.includes(n)):['BBC','Al Jazeera','NPR','The Guardian','DW','France 24','New York Times','Sky News','CBS News','ABC News','Politico','Ukrinform']).map(n=>[n,'']),null],
+['Government feeds',[['UN News','https://news.un.org'],['UK Government','https://www.gov.uk/search/news-and-communications'],['US Department of Defense','https://www.defense.gov'],['The White House','https://www.whitehouse.gov/news'],['USCIRF (US Commission on International Religious Freedom)','https://www.uscirf.gov'],['CISA','https://www.cisa.gov'],['NOAA SWPC','https://www.swpc.noaa.gov'],['National Weather Service','https://www.weather.gov'],['USGS Earthquakes','https://earthquake.usgs.gov'],['FAA NAS Status','https://nasstatus.faa.gov']],null],
+['Conflicts and combat maps',[['Council on Foreign Relations tracker','https://www.cfr.org/global-conflict-tracker/dashboard'],['Institute for the Study of War','https://understandingwar.org'],['DeepState (front line)','https://deepstatemap.live'],['ACLED','https://acleddata.com'],['WarMonit','https://warmonit.com/conflicts'],['Hormuz traffic tracker','https://hormuz.now/faq'],['Reuters','https://www.reuters.com'],['Washington Post','https://www.washingtonpost.com'],['Fides','https://www.fides.org'],['Critical Threats','https://www.criticalthreats.org']],null],
+['Blind Eye',[['Open Doors World Watch List 2026','https://www.opendoorsus.org/persecution/trends'],['Open Doors advocacy report','https://media.opendoorsuk.org/document/pdf/WWL-2026-Advocacy-Report.pdf'],['USCIRF 2026 annual report','https://www.uscirf.gov/sites/default/files/2026-08/USCIRF_2026_AR.pdf'],['USCIRF Nigeria brief, Oct 2026','https://www.uscirf.gov/sites/default/files/2026-10/2026%20Nigeria%20Country%20Brief_0.pdf'],['Intersociety (advocacy; unverified)','https://intersociety-ng.org'],['Christianity Today','https://www.christianitytoday.com/2026/01/christian-persecution-2026-countries-open-doors-watch-list/'],['Vatican News','https://www.vaticannews.va/en/church/news/2026-01/open-doors-world-watch-list-2026-report-christians-persecuted.html']],null],
+['Cyber, hazards, grid',[['ransomware.live','https://www.ransomware.live'],['GDACS (UN/EU disaster alerts)','https://www.gdacs.org'],['ERCOT real-time conditions','https://www.ercot.com/content/cdr/html/real_time_system_conditions.html'],['EIA Grid Monitor','https://www.eia.gov/electricity/gridmonitor/'],['Power Out Map open outage API (county power outages)','https://poweroutmap.com/api/'],['DOE EAGLE-I outage data','https://www.osti.gov/dataexplorer/biblio/dataset/3012826'],['Esri basemap tiles','https://www.esri.com'],['Natural Earth borders','https://www.naturalearthdata.com']],null]];
+ $('src').innerHTML=G.map(g=>g[1]===null?`<h4>${esc(g[0])}</h4><p class="note" style="font-size:14px;color:var(--tx)">${esc(g[2])}</p>`:`<h4>${esc(g[0])}</h4><ul>${g[1].map(x=>`<li>${x[1]?link(x[1],x[0]):esc(x[0])}</li>`).join('')}</ul>`).join('')}
+
+// ===== tab hook =====
+window.onView=t=>{if(t==='news'){renderNews()}else if(t==='combat maps'){CM.on=true;if(!CM.cur)cmSelect('ukraine');else CM.map.invalidateSize()}else if(t==='blind eye'){blindInit()}else if(t==='sources'){srcInit()}else if(t==='us grid & water'){setTimeout(()=>{GM.invalidateSize();gridData()},50)}};
+
+// ===== US grid and water =====
+let GM=null,CTY=null;
+function gridInit(){GM=L.map('gmap',{zoomControl:true}).setView([38.5,-96.5],4);GM.setMinZoom(3);GM.setMaxZoom(10);
+ L.tileLayer(BASE,{maxNativeZoom:16,maxZoom:12}).addTo(GM);
+ GM.createPane('lab').style.zIndex=450;GM.getPane('lab').style.pointerEvents='none';L.tileLayer(REF,{pane:'lab',maxNativeZoom:16,maxZoom:12}).addTo(GM);
+ GM.setMaxZoom(12);GM.createPane('cp').style.zIndex=420;
+ const gl=L.layerGroup().addTo(GM);let rq=0;
+ const ld=()=>{const z=GM.getZoom();if(z<6){gl.clearLayers();return}const b=GM.getBounds(),id=++rq,mv=z<7?345:z<8?230:z<9?115:69;
+  const q=new URLSearchParams({where:'VOLTAGE>='+mv,geometry:[b.getWest(),b.getSouth(),b.getEast(),b.getNorth()].join(','),geometryType:'esriGeometryEnvelope',inSR:4326,outSR:4326,spatialRel:'esriSpatialRelIntersects',outFields:'VOLTAGE,OWNER',maxAllowableOffset:.01,resultRecordCount:1500,f:'geojson'});
+  fetch('https://services1.arcgis.com/Hp6G80Pky0om7QvQ/arcgis/rest/services/Electric_Power_Transmission_Lines/FeatureServer/0/query?'+q).then(r=>r.json()).then(g=>{if(id!==rq)return;gl.clearLayers();L.geoJSON(g,{pane:'cp',style:f=>{const v=f.properties.VOLTAGE;return{color:v>=500?'#ff4d4d':v>=345?'#ffb020':v>=230?'#37e6ff':'#4cff8a',weight:v>=345?2:1.2,opacity:.8}},onEachFeature:(f,l)=>l.bindTooltip((f.properties.OWNER||'Owner n/a')+' · '+f.properties.VOLTAGE+' kV')}).addTo(gl)}).catch(()=>{})};
+ GM.on('moveend',ld);
+ fetch('counties.geojson').then(r=>r.json()).then(g=>{CTY=g;gridData()})}
+const card=(t,rows,pct,col)=>`<div class="gc"><b>${t}</b>${pct!=null?`<div class="bar"><i style="width:${Math.max(0,Math.min(100,pct))}%;background:${col}"></i></div>`:''}${rows.map(r=>`<div class="r"><span>${r[0]}</span><span>${r[1]}</span></div>`).join('')}</div>`;
+let cLayer=null,CSTY=null;
+async function gridData(){let d=null;try{d=await J(API+'/api/grid');if(!d.ok)d=null}catch(e){}
+ const tx=d&&d.texas,ea=d&&d.east,we=d&&d.west;let h='';let lvl=-1;
+ if(tx&&tx.demand&&tx.capacity){const head=(tx.capacity-tx.demand)/tx.capacity*100;const col=head>=20?'#2bff88':head>=10?'#ffae2b':'#ff4a3d';lvl=head>=20?0:head>=10?2:3;
+  h+=card('TEXAS (ERCOT) · LIVE',[['Headroom (capacity − demand)',head.toFixed(0)+'%'],['Demand / capacity',Math.round(tx.demand).toLocaleString()+' / '+Math.round(tx.capacity).toLocaleString()+' MW'],['Frequency',tx.freq+' Hz'],['Wind / solar',Math.round(tx.wind).toLocaleString()+' / '+Math.round(tx.solar).toLocaleString()+' MW'],['Updated',esc(tx.updated||'')]],head,col)}
+ else h+=card('TEXAS (ERCOT)',[['Status','NO DATA']],null);
+ const pw=d&&d.power;if(pw){const on=100-pw.out/pw.tracked*100;lvl=Math.max(lvl,on>=99?0:on>=97?2:3);h=card('US POWER · LIVE',[['Customers with power',on.toFixed(2)+'%'],['Customers out',pw.out.toLocaleString()],['Counties / states affected',pw.counties+' / '+pw.states],['Worst states',(pw.top_states||[]).slice(0,4).map(t=>esc(t.st)+' '+t.out.toLocaleString()+' ('+t.pct+'%)').join(' · ')],['Coverage',(pw.coverage*100).toFixed(0)+'% of customers']],on,on>=99?'#2bff88':on>=97?'#ffae2b':'#ff4a3d')+h}
+ const eia=(nm,x)=>{if(!x||!x.demand)return card(nm,[['Status','NO FEED'],['Needs','EIA API key on the server']],null);const rt=x.ratio!=null?x.ratio*100:(x.forecast?x.demand/x.forecast*100:null);return card(nm+' · EIA',[['Demand vs forecast (100% = on plan)',rt!=null?rt.toFixed(0)+'%':'n/a'],['Demand',Math.round(x.demand).toLocaleString()+' MWh'],['Regions',(x.regions||[]).map(r=>esc(r.id)+' '+(r.forecast?(r.demand/r.forecast*100).toFixed(0)+'%':'n/a')).join(' · ')],['Forecast used',x.regions_total?x.regions_used+' of '+x.regions_total+' regions':''],['Period (UTC)',esc(x.period||'')]],rt!=null?Math.max(0,Math.min(100,100-Math.abs(rt-100)*2)):null,'#35e0f0')};
+ h+=eia('EASTERN INTERCONNECT',ea)+eia('WESTERN INTERCONNECT',we);
+ h+=card('WATER SYSTEMS',[['Status','NO NATIONAL LIVE FEED'],['Boil-water notices','Reported by states and utilities only']],null)+`<div class="gc"><small>Reference: ${link('https://www.epa.gov/ground-water-and-drinking-water','EPA drinking water')} · ${link('https://www.eia.gov/electricity/gridmonitor/','EIA Grid Monitor')}</small></div>`;
+ {let t=$('gtotal');if(!t){t=document.createElement('div');t.id='gtotal';t.style.cssText='margin-top:8px;padding:8px 10px;border:1px solid #1d5560;background:rgba(0,40,50,.5);font-size:13px;line-height:1.4';const m=$('gmap');m.parentNode.insertBefore(t,$('gbanner'))}
+  if(pw&&pw.coverage>0){const WS='WA OR CA NV AZ UT ID MT WY CO NM'.split(' '),AO=['AK','HI'];const g={w:0,e:0,t:0,o:0};(d.states_out||d.counties.map(c=>({st:c.state,out:c.customers_out}))).forEach(c=>{const k=c.st==='TX'?'t':WS.includes(c.st)?'w':AO.includes(c.st)?'o':'e';g[k]+=c.out});
+   const f=n=>{const c=Math.round(n/pw.coverage);return Math.round(c*2.5).toLocaleString()+' people <small>('+c.toLocaleString()+' customers)</small>'};const tot=Math.round(pw.out/pw.coverage);
+   t.innerHTML=`<b>US POWER OUTAGES, APPROXIMATE PEOPLE WITHOUT POWER</b><div class="r"><span>Western Interconnect</span><span style="color:#ffae2b">${f(g.w)}</span></div><div class="r"><span>Eastern Interconnect</span><span style="color:#ffae2b">${f(g.e)}</span></div><div class="r"><span>Texas Interconnect (ERCOT)</span><span style="color:#ffae2b">${f(g.t)}</span></div>${g.o?`<div class="r"><span>Alaska and Hawaii (separate grids)</span><span>${f(g.o)}</span></div>`:''}<div class="r"><b>US total</b><b style="color:#ffae2b">${f(pw.out)}</b></div><small>Estimate: reported outages (${pw.out.toLocaleString()} customers, ${(pw.coverage*100).toFixed(0)}% of customers tracked) scaled to full coverage, at about 2.5 people per customer. Split is by state, so border areas (for example El Paso, TX, which is on the Western grid) are placed by state.</small>`}else t.textContent='US power outage total: no data right now.'}
+ $('gcards').innerHTML=h;setTag('h-gr',lvl,lvl<0?'NO DATA':lvl===0?'GRID NORMAL':'GRID '+LV[lvl]);
+ const co=d&&d.counties;const by={};if(co)co.forEach(x=>by[String(x.fips).padStart(5,'0')]=x);
+ $('gbanner').style.display=co?'none':'block';$('gbanner').textContent='COUNTY OUTAGE FEED UNAVAILABLE: counties shown for reference only';
+ $('gnote').textContent=co?`County power outages: ${co.length} counties with customers out, from the Power Out Map open API (ORNL EAGLE-I and utility feeds, updated about every 5 minutes). Green = no outage or under 1%, amber = 1-10% out, red = 10%+ out. Counties are shaded green only where the utilities report. Coverage is about ${pw?(pw.coverage*100).toFixed(0):'n/a'}% of customers. Water has no national live feed.`:'County outage feed is unavailable right now.';
+ if(cLayer)GM.removeLayer(cLayer);
+ if(CTY)CSTY=f=>{const x=by[f.id];if(GMODE.m==='water')return{color:'#1d5560',weight:.4,fillColor:'#334',fillOpacity:.2};if(!co)return{color:'#1d5560',weight:.4,fillOpacity:0};const p=x?x.perc_out:0;return{color:'#1d5560',weight:.4,fillColor:p>=10?'#ff4a3d':p>=1?'#ffae2b':'#2bff88',fillOpacity:x?(p>=1?.55:.2):.12}};cLayer=L.geoJSON(CTY,{style:CSTY,onEachFeature:(f,l)=>{const x=by[f.id];l.bindTooltip(f.properties.n+(co?(x?`: ${Math.round(x.customers_out).toLocaleString()} customers out (${(+x.perc_out).toFixed(1)}%)`:': no outages reported'):''))}}).addTo(GM)}
+gridInit();setInterval(gridData,300000);
+loadNews();setInterval(loadNews,600000);
+
+// ===== power / water mode + boil orders =====
+const GMODE={m:'power'};const WL=L.layerGroup();let BOIL=null;
+const BC={BOIL:'#3aa0ff',DND:'#c48bff'};
+function boilIcon(k){return L.divIcon({className:'',html:`<div class="drop" style="background:${BC[k]}"></div>`,iconSize:[16,16],iconAnchor:[8,8]})}
+async function loadBoil(){try{const d=await J(API+'/api/boil');BOIL=d.items||[];const SRC=d.sources||[];WL.clearLayers();
+ BOIL.forEach(x=>{L.marker(x.ll,{icon:boilIcon(x.kind),pane:'wpane',title:x.name}).bindPopup(`<b>${esc(x.name)}</b><br>${x.kind==='DND'?'Do not drink / use':'Boil water'} · ${esc(x.st)}${x.county?' · '+esc(x.county)+' Co.':''}<br>Issued: ${esc(x.issued||'n/a')}${x.pop?'<br>Customers/pop: '+esc(x.pop):''}${x.note?'<br>'+esc(x.note):''}<br><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.src)}</a>`).addTo(WL)});
+ const by={};BOIL.forEach(x=>by[x.st]=(by[x.st]||0)+1);
+ $('boilbox').innerHTML=`<div class="gc"><b>WATER · PUBLISHED NOTICES</b><div class="r"><span><i class="drop sm" style="background:${BC.BOIL}"></i> Boil order</span><span>${BOIL.filter(x=>x.kind!=='DND').length}</span></div><div class="r"><span><i class="drop sm" style="background:${BC.DND}"></i> Do not drink / use</span><span>${BOIL.filter(x=>x.kind==='DND').length}</span></div><div class="r"><span>States reporting</span><span>${SRC.filter(s=>s.ok).map(s=>s.st+' '+s.n).join(' · ')}</span></div><small>Only states that publish a list are included (AK, WA, MS, ME). No notice shown elsewhere does not mean none exist.</small><details><summary>List all</summary><ul class="bl">${BOIL.map(x=>`<li><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.name)}</a> <small>${esc(x.st)} · ${esc(x.issued||'')} · ${x.kind==='DND'?'DND':'BOIL'}</small></li>`).join('')}</ul></details></div>`}catch(e){$('boilbox').innerHTML='<div class="gc"><b>WATER</b><div class="r"><span>Status</span><span>FEED UNAVAILABLE</span></div></div>'}}
+function gmodeApply(){const m=GMODE.m;document.querySelectorAll('#gmode button').forEach(b=>b.classList.toggle('on',b.dataset.m===m));
+ GM.createPane('wpane').style.zIndex=600;
+ if(m==='power'){GM.removeLayer(WL)}else{WL.addTo(GM)}
+ if(cLayer&&CSTY)cLayer.setStyle(CSTY);
+ const lg=$('glegend');
+ lg.innerHTML=(m!=='water'?'<b>Power:</b> <span class="sw" style="background:#2bff88"></span> on <span class="sw" style="background:#ffae2b"></span> 1-10% out <span class="sw" style="background:#ff4a3d"></span> 10%+ out ':'')+(m!=='power'?' &nbsp;<b>Water:</b> <i class="drop sm" style="background:#3aa0ff"></i> boil order <i class="drop sm" style="background:#c48bff"></i> do not drink':'');
+ $('gbanner').style.display=m==='power'?'none':'block';$('gbanner').textContent=m==='water'?'WATER: only states that publish notices are shown (no national live water feed)':'POWER FILLS + WATER DOTS: states publishing boil orders only';
+ if(m!=='power'&&!BOIL)loadBoil()}
+document.addEventListener('click',e=>{const b=e.target.closest('#gmode button');if(b){GMODE.m=b.dataset.m;gmodeApply()}});
+setTimeout(()=>{gmodeApply();loadBoil();setInterval(loadBoil,1800000)},300);
