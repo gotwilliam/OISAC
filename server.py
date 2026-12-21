@@ -1,0 +1,1119 @@
+import html as html_mod
+import math
+import asyncio, time, re, json, xml.etree.ElementTree as ET
+from datetime import datetime, timezone, timedelta
+import httpx
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+_cache = {}
+UA = {"User-Agent": "curl/8.5.0", "Accept": "*/*"}
+
+async def cached(key, ttl, fn):
+    now = time.time()
+    if key in _cache and now - _cache[key][0] < ttl:
+        return _cache[key][1]
+    try:
+        val = await fn()
+        val["ok"] = True
+    except Exception as e:
+        if key in _cache:
+            return {**_cache[key][1], "stale": True}
+        return {"ok": False, "error": str(e)[:120]}
+    val["fetched"] = datetime.now(timezone.utc).isoformat()
+    _cache[key] = (now, val)
+    return val
+
+async def get(url, **kw):
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True, headers=UA) as c:
+        r = await c.get(url, **kw); r.raise_for_status(); return r
+
+def parse_rss(text, n=12):
+    root = ET.fromstring(text); out = []
+    for it in root.iter("item"):
+        out.append({"title": (it.findtext("title") or "").strip(), "link": (it.findtext("link") or "").strip(),
+                    "date": (it.findtext("pubDate") or "").strip()})
+        if len(out) >= n: break
+    return out
+
+BROWSER = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+           "Accept": "application/rss+xml,application/xml,text/xml,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9"}
+
+async def cisa_rss(url, n):
+    """CISA feeds block some cloud IPs. Try direct, then a browser-style request, then a public RSS relay."""
+    errs = []
+    for hdr in (UA, BROWSER):
+        try:
+            async with httpx.AsyncClient(timeout=25, follow_redirects=True, headers=hdr) as c:
+                r = await c.get(url); r.raise_for_status()
+                return parse_rss(r.text, n)
+        except Exception as e:
+            errs.append("direct " + str(e)[:60])
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=BROWSER) as c:
+            r = await c.get("https://api.rss2json.com/v1/api.json", params={"rss_url": url}); r.raise_for_status()
+            j = r.json()
+            if j.get("status") == "ok" and j.get("items"):
+                return [{"title": i["title"].strip(), "link": i["link"].strip(), "date": i.get("pubDate", "")} for i in j["items"][:n]]
+            errs.append("relay " + str(j)[:60])
+    except Exception as e:
+        errs.append("relay " + str(e)[:60])
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=BROWSER) as c:
+            r = await c.get("https://api.allorigins.win/raw", params={"url": url}); r.raise_for_status()
+            return parse_rss(r.text, n)
+    except Exception as e:
+        errs.append("relay2 " + str(e)[:60])
+    raise Exception(" | ".join(errs))
+
+@app.get("/api/kev")
+async def kev():
+    async def f():
+        d = (await get("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json")).json()
+        v = sorted(d["vulnerabilities"], key=lambda x: x["dateAdded"], reverse=True)
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
+        recent = [x for x in v if x["dateAdded"] >= cutoff]
+        return {"total": d["count"], "version": d["catalogVersion"], "last7": len(recent),
+                "ransom7": sum(1 for x in recent if x.get("knownRansomwareCampaignUse") == "Known"),
+                "items": [{"cve": x["cveID"], "vendor": x["vendorProject"], "product": x["product"], "name": x["vulnerabilityName"],
+                           "added": x["dateAdded"], "due": x["dueDate"], "ransom": x.get("knownRansomwareCampaignUse") == "Known"} for x in v[:14]]}
+    return await cached("kev", 900, f)
+
+@app.get("/api/ics")
+async def ics():
+    async def f():
+        items = await cisa_rss("https://www.cisa.gov/cybersecurity-advisories/ics-advisories.xml", 14)
+        return {"items": items}
+    return await cached("ics", 900, f)
+
+@app.get("/api/advisories")
+async def adv():
+    async def f():
+        return {"items": await cisa_rss("https://www.cisa.gov/cybersecurity-advisories/all.xml", 10)}
+    return await cached("adv", 900, f)
+
+CRIT = ("energy","utilit","health","transport","telecom","manufactur","government","public sector","construction","logistic","water","oil")
+@app.get("/api/ransom")
+async def ransom():
+    async def f():
+        d = (await get("https://api.ransomware.live/v2/recentvictims")).json()
+        now = datetime.now(timezone.utc); out = []; c24 = 0; crit24 = 0
+        for x in d:
+            ts = x.get("discovered") or x.get("attackdate") or ""
+            try: t = datetime.fromisoformat(ts.replace("Z","+00:00").replace(" ","T"))
+            except Exception: continue
+            if t.tzinfo is None: t = t.replace(tzinfo=timezone.utc)
+            age = (now - t).total_seconds()/3600
+            act = (x.get("activity") or "")
+            crit = any(k in act.lower() for k in CRIT)
+            if age <= 24: c24 += 1; crit24 += crit
+            out.append({"victim": x.get("victim",""), "group": x.get("group",""), "sector": act or "Unknown",
+                        "country": x.get("country",""), "ts": t.isoformat(), "crit": crit})
+        out.sort(key=lambda r: r["ts"], reverse=True)
+        crit_items = [r for r in out if r["crit"]][:12]
+        return {"last24": c24, "crit24": crit24, "items": crit_items, "all": out[:6]}
+    return await cached("ransom", 600, f)
+
+@app.get("/api/faa")
+async def faa():
+    async def f():
+        root = ET.fromstring((await get("https://nasstatus.faa.gov/api/airport-status-information")).text)
+        res = {"stops": [], "gdp": [], "delays": [], "closures": [], "updated": root.findtext("Update_Time")}
+        for dt in root.iter("Delay_type"):
+            name = dt.findtext("Name") or ""
+            if "Ground Stop" in name:
+                res["stops"] = [{"arpt": p.findtext("ARPT"), "reason": p.findtext("Reason"), "end": p.findtext("End_Time")} for p in dt.iter("Program")]
+            elif "Ground Delay" in name:
+                res["gdp"] = [{"arpt": p.findtext("ARPT"), "reason": p.findtext("Reason"), "avg": p.findtext("Avg")} for p in dt.iter("Ground_Delay")]
+            elif "General" in name:
+                res["delays"] = [{"arpt": p.findtext("ARPT"), "reason": p.findtext("Reason")} for p in dt.iter("Delay")]
+            elif "Clos" in name:
+                res["closures"] = [{"arpt": p.findtext("ARPT"), "reason": p.findtext("Reason")} for p in dt.iter("Airport")]
+        return res
+    return await cached("faa", 180, f)
+
+SERVICES = {"Cloudflare": "https://www.cloudflarestatus.com/api/v2/summary.json",
+            "GitHub": "https://www.githubstatus.com/api/v2/summary.json",
+            "Discord": "https://discordstatus.com/api/v2/summary.json",
+            "OpenAI": "https://status.openai.com/api/v2/summary.json",
+            "Zoom": "https://status.zoom.us/api/v2/summary.json",
+            "Atlassian": "https://status.atlassian.com/api/v2/summary.json"}
+@app.get("/api/services")
+async def services():
+    async def f():
+        out = []
+        for n, u in SERVICES.items():
+            try:
+                d = (await get(u)).json()
+                out.append({"name": n, "indicator": d["status"]["indicator"], "desc": d["status"]["description"],
+                            "incidents": [i["name"] for i in d.get("incidents", [])][:2]})
+            except Exception:
+                out.append({"name": n, "indicator": "unknown", "desc": "No data", "incidents": []})
+        return {"items": out}
+    return await cached("svc", 240, f)
+
+
+@app.get("/api/cyberattacks")
+async def cyberattacks(days: int = 90):
+    days = max(7, min(days, 120))
+    async def f():
+        d = None
+        for _ in range(1):
+            try:
+                d = (await get("https://api.ransomware.live/v2/recentcyberattacks")).json()
+                if isinstance(d, list): break
+            except Exception:
+                pass
+        if not isinstance(d, list): raise RuntimeError("rate limited")
+        return {"items": d}
+    r = await cached("rca", 1800, f)
+    if not r.get("ok"):
+        return r
+    cut = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    items = [{"date": x.get("date"), "country": x.get("country"), "victim": x.get("victim"), "title": x.get("title"),
+              "summary": (x.get("summary") or x.get("description") or "")[:260], "url": x.get("url") or x.get("link"),
+              "gang": x.get("claim_gang"), "domain": x.get("domain")}
+             for x in r["items"] if (x.get("date") or "") >= cut]
+    items.sort(key=lambda x: x["date"], reverse=True)
+    return {"ok": True, "items": items, "days": days, "fetched": r.get("fetched"),
+            "oldest": min([x["date"] for x in r["items"] if x.get("date")] or [None])}
+
+@app.get("/api/gdacs")
+async def gdacs():
+    async def f():
+        out = []
+        for t in ("TC", "FL", "VO", "WF"):
+            try:
+                d = (await get(f"https://www.gdacs.org/gdacsapi/api/events/geteventlist/MAP?eventtype={t}")).json()
+            except Exception:
+                continue
+            for ft in d.get("features", []):
+                p = ft["properties"]; g = ft["geometry"]
+                if g.get("type") != "Point" or p.get("iscurrent") == "false":
+                    continue
+                out.append({"id": f"{t}{p['eventid']}", "type": t, "name": p.get("name"), "level": p.get("alertlevel"),
+                            "country": p.get("country"), "from": p.get("fromdate"), "to": p.get("todate"),
+                            "lon": g["coordinates"][0], "lat": g["coordinates"][1], "url": p.get("url", {}).get("report")})
+        seen = {}
+        for o in out: seen[o["id"]] = o
+        return {"items": list(seen.values())}
+    return await cached("gdacs", 1200, f)
+
+# ---------------- NEWS (multi-outlet verification) ----------------
+NEWS_FEEDS = {
+ "BBC": "https://feeds.bbci.co.uk/news/world/rss.xml", "Al Jazeera": "https://www.aljazeera.com/xml/rss/all.xml",
+ "NPR": "https://feeds.npr.org/1004/rss.xml", "The Guardian": "https://www.theguardian.com/world/rss",
+ "DW": "https://rss.dw.com/xml/rss-en-world", "France 24": "https://www.france24.com/en/rss",
+ "New York Times": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "Sky News": "https://feeds.skynews.com/feeds/rss/world.xml",
+ "CBS News": "https://www.cbsnews.com/latest/rss/world", "ABC News": "https://abcnews.go.com/abcnews/internationalheadlines",
+ "Politico": "https://rss.politico.com/politics-news.xml", "Ukrinform": "https://www.ukrinform.net/rss/block-lastnews"}
+GOV_FEEDS = {
+ "UN News": "https://news.un.org/feed/subscribe/en/news/all/rss.xml", "UK Government": "https://www.gov.uk/search/news-and-communications.atom",
+ "US Dept of Defense": "https://www.defense.gov/DesktopModules/ArticleCS/RSS.ashx?ContentType=1&Site=945&max=10",
+ "The White House": "https://www.whitehouse.gov/news/feed/"}
+GAZ = {  # keyword -> (label, lat, lon, conflict id or None)
+ "ukraine":("Ukraine",49,32,"ukraine"),"kyiv":("Kyiv",50.45,30.52,"ukraine"),"kiev":("Kyiv",50.45,30.52,"ukraine"),"russia":("Russia",55.7,37.6,"ukraine"),"crimea":("Crimea",45,34,"ukraine"),"zelensky":("Ukraine",49,32,"ukraine"),"kremlin":("Moscow",55.75,37.6,"ukraine"),"putin":("Moscow",55.75,37.6,"ukraine"),
+ "hormuz":("Strait of Hormuz",26.6,56.3,"iran"),"iran":("Iran",32,53,"iran"),"tehran":("Tehran",35.7,51.4,"iran"),"irgc":("Iran",32,53,"iran"),"tanker":("Gulf",26.5,56,"iran"),"persian gulf":("Gulf",26.5,52,"iran"),
+ "gaza":("Gaza",31.45,34.4,"gaza"),"hamas":("Gaza",31.45,34.4,"gaza"),"israel":("Israel",31.5,34.9,"gaza"),"west bank":("West Bank",32,35.2,"gaza"),
+ "lebanon":("Lebanon",33.5,35.7,"lebanon"),"hezbollah":("Lebanon",33.5,35.7,"lebanon"),"beirut":("Beirut",33.9,35.5,"lebanon"),
+ "sudan":("Sudan",13.2,29.5,"sudan"),"khartoum":("Khartoum",15.5,32.5,"sudan"),"darfur":("Darfur",13.5,25,"sudan"),"el obeid":("El Obeid",13.2,30.2,"sudan"),
+ "yemen":("Yemen",15.4,44.2,"yemen"),"houthi":("Yemen",15.4,44.2,"yemen"),"red sea":("Red Sea",18,40,"yemen"),
+ "myanmar":("Myanmar",21.5,96,"myanmar"),"congo":("DR Congo",-1.7,29.2,"drc"),"m23":("DR Congo",-1.7,29.2,"drc"),"goma":("Goma",-1.68,29.22,"drc"),
+ "mali":("Mali",14.5,-1.5,"sahel"),"burkina":("Burkina Faso",12.3,-1.5,"sahel"),"niger ":("Niger",16,8,"sahel"),"sahel":("Sahel",14.5,-1.5,"sahel"),
+ "ethiopia":("Ethiopia",9,38.7,"ethiopia"),"somalia":("Somalia",3.5,45.5,"somalia"),"nigeria":("Nigeria",9,8,"nigeria"),"boko haram":("Nigeria",11,13,"nigeria"),
+ "south sudan":("South Sudan",7.5,30,"ssudan"),"haiti":("Haiti",18.55,-72.3,"haiti"),"mexico":("Mexico",24.5,-104.5,"mexico"),"syria":("Syria",35,38.5,"syria"),"damascus":("Damascus",33.5,36.3,"syria"),
+ "pakistan":("Pakistan",30,70,"afgpak"),"afghanistan":("Afghanistan",33,66,"afgpak"),"kashmir":("Kashmir",34,74.5,"kashmir"),"india":("India",22,79,None),
+ "taiwan":("Taiwan",24,121,"taiwan"),"north korea":("North Korea",40,127,"korea"),"south china sea":("South China Sea",12,114,"scs"),"venezuela":("Venezuela",7,-66,"venez"),"colombia":("Colombia",5,-73,"colombia"),
+ "china":("China",35,103,None),"iraq":("Iraq",33.3,44.4,"iraq"),"libya":("Libya",32.5,15,"libya"),"mozambique":("Mozambique",-12.5,40,"moz"),"cambodia":("Cambodia",14.4,103,"thkh"),
+ "armenia":("Armenia",40,45,"armaz"),"azerbaijan":("Azerbaijan",40.4,49.9,"armaz"),"turkey":("Turkey",39,35,None),"syria ":("Syria",35,38.5,"syria"),
+ "washington":("Washington",38.9,-77,None),"white house":("Washington",38.9,-77,None),"congress":("Washington",38.9,-77,None),"senate":("Washington",38.9,-77,None),
+ "europe":("Europe",50,10,None),"london":("London",51.5,-0.12,None),"paris":("Paris",48.85,2.35,None),"germany":("Germany",51,10,None),"japan":("Japan",36,138,None),"australia":("Australia",-25,134,None),"brazil":("Brazil",-10,-52,None),"canada":("Canada",56,-106,None),"egypt":("Egypt",26,30,None),"saudi":("Saudi Arabia",24,45,None),"qatar":("Qatar",25.3,51.2,None),"oman":("Oman",21,57,None),"jordan":("Jordan",31,36,None),"philippines":("Philippines",12,122,None)}
+STOP = set("the a an and or of in on at to for from with by as is are was were be been it its this that these those after before over under into amid says said say new news live latest update how why what who when will could would may might more most than about out up down off not no has have had his her their they them he she we you our us".split())
+def toks(t):
+    return {w for w in re.findall(r"[a-z0-9']+", t.lower()) if len(w) > 3 and w not in STOP}
+def parse_feed(txt, name):
+    out = []
+    try:
+        root = ET.fromstring(txt)
+    except Exception:
+        return out
+    for it in list(root.iter("item")) + list(root.iter("{http://www.w3.org/2005/Atom}entry")):
+        def g(*tags):
+            for t in tags:
+                e = it.find(t)
+                if e is not None and (e.text or e.get("href")): return (e.text or e.get("href")).strip()
+            return ""
+        title = re.sub(r"<[^>]+>", "", g("title", "{http://www.w3.org/2005/Atom}title"))
+        link = g("link") or g("{http://www.w3.org/2005/Atom}link")
+        d = g("pubDate", "{http://www.w3.org/2005/Atom}updated", "{http://www.w3.org/2005/Atom}published", "{http://purl.org/dc/elements/1.1/}date")
+        try:
+            from email.utils import parsedate_to_datetime
+            try: dt = parsedate_to_datetime(d)
+            except Exception: dt = datetime.fromisoformat(d.replace("Z", "+00:00"))
+            if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+        if title: out.append({"src": name, "title": title, "url": link, "ts": dt.timestamp()})
+    return out
+def geo(title):
+    t = " " + title.lower() + " "
+    best = None
+    for k, v in GAZ.items():
+        i = t.find(k)
+        if i >= 0 and (best is None or i < best[0]): best = (i, v)
+    if not best: return None
+    v = best[1]
+    return {"place": v[0], "lat": v[1], "lon": v[2], "conflict": v[3]}
+@app.get("/api/news")
+async def news():
+    async def f():
+        async def one(n, u, gov):
+            try:
+                r = await get(u)
+                its = parse_feed(r.text, n)
+                for i in its: i["gov"] = gov
+                return its
+            except Exception:
+                return []
+        res = await asyncio.gather(*[one(n, u, False) for n, u in NEWS_FEEDS.items()], *[one(n, u, True) for n, u in GOV_FEEDS.items()])
+        cut = time.time() - 48 * 3600
+        items = [i for r in res for i in r if i["ts"] >= cut]
+        ok = [n for n, r in zip(list(NEWS_FEEDS) + list(GOV_FEEDS), res) if r]
+        media = [i for i in items if not i["gov"]]
+        clusters = []
+        for i in sorted(media, key=lambda x: -x["ts"]):
+            tk = toks(i["title"]); i["tk"] = tk
+            best = None; bs = 0
+            for c in clusters:
+                inter = len(tk & c["tk"])
+                if inter >= 3 and inter / max(1, min(len(tk), len(c["tk"]))) >= 0.45 and inter > bs:
+                    best, bs = c, inter
+            if best:
+                if all(x["src"] != i["src"] for x in best["items"]): best["items"].append(i); best["tk"] |= tk
+            else:
+                clusters.append({"tk": set(tk), "items": [i]})
+        out = []
+        for c in clusters:
+            its = c["items"]; n = len(its)
+            out.append({"title": its[0]["title"], "ts": max(x["ts"] for x in its), "n": n, "status": "VERIFIED" if n >= 3 else "DEVELOPING" if n == 2 else "SINGLE",
+                        "sources": [{"name": x["src"], "title": x["title"], "url": x["url"], "ts": x["ts"]} for x in its], "geo": geo(" ".join(x["title"] for x in its))})
+        for i in items:
+            if i["gov"]:
+                out.append({"title": i["title"], "ts": i["ts"], "n": 1, "status": "GOVERNMENT", "sources": [{"name": i["src"], "title": i["title"], "url": i["url"], "ts": i["ts"]}], "geo": geo(i["title"])})
+        out.sort(key=lambda x: -x["ts"])
+        return {"items": out[:400], "feeds_ok": ok, "feeds_all": list(NEWS_FEEDS) + list(GOV_FEEDS), "gov": list(GOV_FEEDS)}
+    return await cached("news", 600, f)
+
+# ---------------- UKRAINE FRONT LINE (DeepState) ----------------
+@app.get("/api/frontline/ukraine")
+async def front_ukraine():
+    async def f():
+        d = (await get("https://deepstatemap.live/api/history/last")).json()
+        polys, pts = [], []
+        def rc(c): return [round(c[0], 4), round(c[1], 4)]
+        for ft in d["map"]["features"]:
+            nm = (ft["properties"].get("name") or ""); en = nm.split("///")[1].strip() if "///" in nm else nm
+            g = ft["geometry"]; low = en.lower()
+            if g["type"] == "Polygon":
+                kind = "occupied" if "occupied" in low or "cadr" in low else "liberated" if "liberated" in low else "unknown" if "unknown" in low else None
+                if kind: polys.append({"kind": kind, "name": en[:60], "c": [[rc(p) for p in ring] for ring in g["coordinates"]]})
+            elif g["type"] == "Point":
+                pts.append({"name": en[:90], "kind": "attack" if "direction of attack" in low else "unit", "ll": [round(g["coordinates"][1], 4), round(g["coordinates"][0], 4)]})
+        return {"asof": d.get("datetime"), "polys": polys, "points": pts}
+    return await cached("front_ua", 1800, f)
+
+# ---------------- GRID ----------------
+import os, html as _html
+@app.get("/api/grid")
+async def grid():
+    async def f():
+        out = {"texas": None, "east": None, "west": None, "counties": None}
+        try:
+            t = (await get("https://www.ercot.com/content/cdr/html/real_time_system_conditions.html")).text
+            txt = re.sub(r"<[^>]+>", " ", t); txt = re.sub(r"\s+", " ", txt)
+            def num(label):
+                m = re.search(re.escape(label) + r"\s*(-?[\d.]+)", txt); return float(m.group(1)) if m else None
+            out["texas"] = {"freq": num("Current Frequency"), "demand": num("Actual System Demand"), "capacity": num("Total System Capacity (not including Ancillary Services)"),
+                            "wind": num("Total Wind Output"), "solar": num("Total PVGR Output"),
+                            "updated": (re.search(r"Last Updated: ([A-Za-z]+ \d+, \d+ [\d:]+)", txt) or [None, None])[1]}
+        except Exception:
+            pass
+        key = os.environ.get("EIA_API_KEY")
+        if key:
+            EAST = ["MIDA", "CENT", "NY", "SE", "FLA", "NE", "TEN", "CAR", "MIDW"]
+            WEST = ["NW", "CAL", "SW"]
+            try:
+                p = [("api_key", key), ("frequency", "hourly"), ("data[0]", "value"), ("sort[0][column]", "period"), ("sort[0][direction]", "desc"), ("length", "400")]
+                p += [("facets[respondent][]", r) for r in EAST + WEST] + [("facets[type][]", "D"), ("facets[type][]", "DF")]
+                rows = (await get("https://api.eia.gov/v2/electricity/rto/region-data/data/", params=p)).json()["response"]["data"]
+                per = {}
+                for r in rows:
+                    per.setdefault(r["respondent"], {}).setdefault(r["type"], {}).setdefault(r["period"], float(r["value"]))
+                def agg(group, nm):
+                    # use one common hour for every region, and ignore forecasts that look broken
+                    cnt = {}
+                    for g in group:
+                        d = per.get(g, {}).get("D", {}); f = per.get(g, {}).get("DF", {})
+                        for t in d:
+                            if t in f: cnt[t] = cnt.get(t, 0) + 1
+                    if not cnt: return None
+                    need = max(1, int(len(group) * 0.7 + .5)) if len(group) > 3 else len(group)
+                    ok_t = [t for t, c in cnt.items() if c >= need] or [max(cnt, key=lambda t: (cnt[t], t))]
+                    T = max(ok_t)
+                    regs = []; dsum = 0; dgood = 0; fgood = 0
+                    for g in group:
+                        d = per.get(g, {}).get("D", {}); f = per.get(g, {}).get("DF", {})
+                        if T not in d: continue
+                        dv = d[T]; fv = f.get(T)
+                        good = fv is not None and dv > 0 and 0.5 <= fv / dv <= 2.0
+                        regs.append({"id": g, "demand": dv, "forecast": fv if good else None})
+                        dsum += dv
+                        if good: dgood += dv; fgood += fv
+                    if not regs: return None
+                    return {"demand": dsum, "forecast": fgood if fgood else None, "ratio": round(dgood / fgood, 3) if fgood else None,
+                            "period": T, "regions": regs, "regions_used": sum(1 for r in regs if r["forecast"]), "regions_total": len(group)}
+                out["east"] = agg(EAST, "east"); out["west"] = agg(WEST, "west")
+            except Exception as e:
+                out["eia_error"] = str(e)[:120]
+        try:
+            B = "https://poweroutmap.com/api/v1"
+            nat = (await get(B + "/outages")).json()
+            cs = []
+            for off in (0, 500):
+                r = (await get(B + "/outages/counties", params={"limit": 500, "offset": off})).json()
+                cs += r.get("data", [])
+                if len(r.get("data", [])) < 500: break
+            dd = nat["data"]
+            try:
+                st = (await get(B + "/outages/states")).json().get("data", [])
+                out["states_out"] = [{"st": x["state"], "out": x["customers_out"]} for x in st]
+            except Exception:
+                pass
+            out["counties"] = [{"fips": c["fips"], "name": c["name"], "state": c["state"], "customers_out": c["customers_out"], "total_customers": c["customers"], "perc_out": round(c["share_out"] * 100, 2)} for c in cs]
+            out["power"] = {"out": dd["customers_out"], "tracked": dd["coverage"]["customers_tracked"], "total": dd["coverage"]["customers"], "coverage": dd["coverage"]["share"], "states": dd["states_affected"], "counties": dd["counties_affected"],
+                            "top_states": [{"st": x["state"], "name": x["name"], "out": x["customers_out"], "pct": round(x["share_out"] * 100, 2)} for x in dd["top_states"]], "updated": nat.get("meta", {}).get("updated")}
+        except Exception as e:
+            out["power_error"] = str(e)[:100]
+        return out
+    return await cached("grid", 240, f)
+
+
+_CC = {}
+def county_pt(state_fips, name):
+    global _CC
+    if not _CC:
+        g = json.load(open("public/counties.geojson"))
+        for f in g["features"]:
+            polys = f["geometry"]["coordinates"] if f["geometry"]["type"] == "MultiPolygon" else [f["geometry"]["coordinates"]]
+            xs = [c[0] for p in polys for c in p[0]]; ys = [c[1] for p in polys for c in p[0]]
+            _CC[(f["id"][:2], f["properties"]["n"].lower().replace(" county", "").replace(" parish", ""))] = [(min(ys) + max(ys)) / 2, (min(xs) + max(xs)) / 2]
+    return _CC.get((state_fips, name.lower().replace(" county", "").strip()))
+
+def _cells(row):
+    return [re.sub(r"\s+", " ", html_mod.unescape(re.sub(r"<[^>]+>", " ", c))).strip() for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)]
+
+@app.get("/api/boil")
+async def boil():
+    async def f():
+        items = []; srcs = []
+        # Alaska DEC (point features, open notices only)
+        try:
+            r = (await get("https://dec.alaska.gov/arcgis/rest/services/EH/BWN_DND/FeatureServer/0/query", params={"where": "CLOSED_DATE IS NULL", "outFields": "TINWSYS_NAME,BWN_Issue_Date,TYPE_CODE_CV,NAME,D_POPULATION_COUNT", "outSR": 4326, "f": "geojson"})).json()
+            n = 0
+            for ft in r.get("features", []):
+                p = ft["properties"]; c = ft["geometry"]["coordinates"]
+                items.append({"st": "AK", "name": (p.get("TINWSYS_NAME") or "").title(), "ll": [c[1], c[0]], "kind": "DND" if (p.get("TYPE_CODE_CV") or "").startswith("DND") else "BOIL", "issued": datetime.fromtimestamp(p["BWN_Issue_Date"] / 1000, timezone.utc).strftime("%Y-%m-%d") if p.get("BWN_Issue_Date") else None, "pop": p.get("D_POPULATION_COUNT"), "src": "Alaska DEC", "url": "https://dec.alaska.gov/arcgis/rest/services/EH/BWN_DND/FeatureServer/0"}); n += 1
+            srcs.append({"st": "AK", "n": n, "ok": True})
+        except Exception:
+            srcs.append({"st": "AK", "n": 0, "ok": False})
+        # Washington DOH
+        try:
+            t = (await get("https://doh.wa.gov/community-and-environment/drinking-water/active-alerts")).text
+            n = 0
+            for row in re.findall(r"<tr.*?</tr>", t, re.S)[1:]:
+                c = _cells(row); c = [x for x in c if x]
+                if len(c) < 4: continue
+                ll = county_pt("53", c[0])
+                act = c[3]
+                if ll and re.search(r"boil|drink|consume", act, re.I):
+                    items.append({"st": "WA", "name": c[1], "county": c[0], "ll": ll, "kind": "BOIL" if re.search("boil", act, re.I) else "DND", "issued": c[2], "note": act, "src": "WA Dept of Health", "url": "https://doh.wa.gov/community-and-environment/drinking-water/active-alerts"}); n += 1
+            srcs.append({"st": "WA", "n": n, "ok": True})
+        except Exception:
+            srcs.append({"st": "WA", "n": 0, "ok": False})
+        # Mississippi MSDH
+        try:
+            t = (await get("https://msdh.ms.gov/safe-food-water-and-housing/water-supply/water-safety-notices")).text
+            i = t.find('"activeAlerts":[')
+            seg = t[i:].replace('\\/', '/')
+            arr = json.JSONDecoder().raw_decode(seg[seg.index("["):])[0]
+            n = 0
+            for a in arr:
+                ll = county_pt("28", a.get("county") or "")
+                if ll:
+                    ttl = a.get("title") or ""
+                    items.append({"st": "MS", "name": ttl, "county": a.get("county"), "ll": ll, "kind": "BOIL" if re.search("boil", ttl, re.I) or True else "DND", "issued": (a.get("issued_at") or "")[:10], "pop": a.get("customers_affected"), "note": a.get("affected_area"), "src": "Mississippi State Dept of Health", "url": "https://msdh.ms.gov/safe-food-water-and-housing/water-supply/water-safety-notices"}); n += 1
+            srcs.append({"st": "MS", "n": n, "ok": True})
+        except Exception:
+            srcs.append({"st": "MS", "n": 0, "ok": False})
+        # Maine CDC (boil water orders table)
+        try:
+            t = (await get("https://www1.maine.gov/dhhs/mecdc/healthy-living/health-safety/drinking-water-safety/information-for-consumers/drinking-water-safety-alerts")).text
+            n = 0
+            tb = re.search(r"<table.*?</table>", t, re.S)
+            for row in re.findall(r"<tr.*?</tr>", tb.group(0) if tb else "", re.S)[1:]:
+                c = _cells(row)
+                if len(c) < 8: continue
+                ll = county_pt("23", c[4])
+                if ll:
+                    items.append({"st": "ME", "name": c[0], "county": c[4], "ll": ll, "kind": "BOIL", "issued": c[5], "note": c[7], "src": "Maine CDC", "url": "https://www1.maine.gov/dhhs/mecdc/healthy-living/health-safety/drinking-water-safety/information-for-consumers/drinking-water-safety-alerts"}); n += 1
+            srcs.append({"st": "ME", "n": n, "ok": True})
+        except Exception:
+            srcs.append({"st": "ME", "n": 0, "ok": False})
+        return {"ok": True, "items": items, "sources": srcs}
+    return await cached("boil", 1800, f)
+
+# ===================== CONNECTIVITY + SHTF WATCH =====================
+import os as _os, statistics as _st
+from collections import deque
+IODA = "https://api.ioda.inetintel.cc.gatech.edu/v2"
+STATES = {"Alabama":("AL","01"),"Alaska":("AK","02"),"Arizona":("AZ","04"),"Arkansas":("AR","05"),"California":("CA","06"),"Colorado":("CO","08"),"Connecticut":("CT","09"),"Delaware":("DE","10"),"District of Columbia":("DC","11"),"Florida":("FL","12"),"Georgia":("GA","13"),"Hawaii":("HI","15"),"Idaho":("ID","16"),"Illinois":("IL","17"),"Indiana":("IN","18"),"Iowa":("IA","19"),"Kansas":("KS","20"),"Kentucky":("KY","21"),"Louisiana":("LA","22"),"Maine":("ME","23"),"Maryland":("MD","24"),"Massachusetts":("MA","25"),"Michigan":("MI","26"),"Minnesota":("MN","27"),"Mississippi":("MS","28"),"Missouri":("MO","29"),"Montana":("MT","30"),"Nebraska":("NE","31"),"Nevada":("NV","32"),"New Hampshire":("NH","33"),"New Jersey":("NJ","34"),"New Mexico":("NM","35"),"New York":("NY","36"),"North Carolina":("NC","37"),"North Dakota":("ND","38"),"Ohio":("OH","39"),"Oklahoma":("OK","40"),"Oregon":("OR","41"),"Pennsylvania":("PA","42"),"Rhode Island":("RI","44"),"South Carolina":("SC","45"),"South Dakota":("SD","46"),"Tennessee":("TN","47"),"Texas":("TX","48"),"Utah":("UT","49"),"Vermont":("VT","50"),"Virginia":("VA","51"),"Washington":("WA","53"),"West Virginia":("WV","54"),"Wisconsin":("WI","55"),"Wyoming":("WY","56")}
+WEST = set("WA OR CA NV AZ UT ID MT WY CO NM".split()); OTHER = {"AK", "HI"}
+def grid_of(st):
+    return "texas" if st == "TX" else "west" if st in WEST else "other" if st in OTHER else "east"
+CARRIERS = {"att": ("AT&T", "20057"), "verizon": ("Verizon", "6167"), "tmobile": ("T-Mobile", "21928")}
+def lvl_ratio(r):
+    return 0 if r is None or r >= .9 else 1 if r >= .75 else 2 if r >= .5 else 3
+
+def ratio_of(series, minbase=0):
+    for s in series:
+        if s["datasource"] == "ping-slash24":
+            v = [a for a in s["values"] if isinstance(a, (int, float))]
+            if len(v) < 20: return None
+            base = _st.median(v)
+            if base < minbase or base <= 0: return None
+            return round(v[-1] / base, 3)
+    return None
+
+_CONN_FAIL = {"t": 0, "e": ""}
+@app.get("/api/connectivity")
+async def connectivity():
+    async def f():
+        now = int(time.time()); fr = now - 7 * 86400
+        async with httpx.AsyncClient(timeout=40, follow_redirects=True, headers=UA) as c:
+            async def jget(url, **kw):
+                last = None
+                for i in range(3):
+                    try:
+                        r = await c.get(url, **kw)
+                        if r.status_code == 200: return r.json()
+                        last = "HTTP " + str(r.status_code)
+                    except Exception as e:
+                        last = str(e)[:60]
+                    await asyncio.sleep(1 + i)
+                raise Exception("IODA unavailable: " + str(last))
+            regs = (await jget(IODA + "/entities/query", params={"entityType": "region", "relatedTo": "country/US", "limit": 200}))["data"]
+            regs = {x["name"]: x["code"] for x in regs if x["name"] in STATES}
+            sem = asyncio.Semaphore(10)
+            async def sig(kind, code, minbase=0):
+                async with sem:
+                    try:
+                        j = await jget(f"{IODA}/signals/raw/{kind}/{code}", params={"from": fr, "until": now, "maxPoints": 400})
+                        return ratio_of(j["data"][0], minbase)
+                    except Exception:
+                        return None
+            names = list(regs)
+            jobs = [sig("region", regs[n]) for n in names]
+            for k, (cn, asn) in CARRIERS.items():
+                jobs.append(sig("asn", asn))
+                jobs += [sig("geoasn", f"{asn}-{regs[n]}", 20) for n in names]
+            jobs.append(sig("country", "US"))
+            res = await asyncio.gather(*jobs)
+            n = len(names); i = n
+            states = [{"name": nm, "st": STATES[nm][0], "fips": STATES[nm][1], "net": res[j], "lvl": lvl_ratio(res[j])} for j, nm in enumerate(names)]
+            carriers = []
+            for k, (cn, asn) in CARRIERS.items():
+                nat = res[i]; per = res[i + 1:i + 1 + n]; i += 1 + n
+                carriers.append({"key": k, "name": cn, "asn": asn, "national": nat, "lvl": lvl_ratio(nat),
+                                 "states": {STATES[names[j]][0]: per[j] for j in range(n)}})
+            us = res[i]
+            ev = []
+            try:
+                e = (await jget(IODA + "/outages/events", params={"entityType": "region", "relatedTo": "country/US", "from": now - 86400, "until": now, "limit": 200})).get("data", [])
+                for x in e[:40]:
+                    en = x.get("entity", {}) if isinstance(x, dict) else {}
+                    ev.append({"name": en.get("name", "?"), "start": x.get("start"), "duration": x.get("duration"), "score": x.get("score")})
+            except Exception:
+                pass
+        if not any(x["net"] is not None for x in states): raise Exception("IODA returned no signal data")
+        return {"states": states, "carriers": carriers, "us": us, "us_lvl": lvl_ratio(us), "events": ev}
+    if time.time() - _CONN_FAIL["t"] < 90 and "conn" not in _cache:
+        return {"ok": False, "error": _CONN_FAIL["e"]}
+    r = await cached("conn", 600, f)
+    if not r.get("ok"): _CONN_FAIL.update({"t": time.time(), "e": r.get("error", "")})
+    return r
+
+# ---------- Cloudflare Radar outage list (backup source) ----------
+@app.get("/api/outages")
+async def radar_outages():
+    tok = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+    if not tok:
+        return {"ok": False, "needs_token": True, "error": "CLOUDFLARE_API_TOKEN not set"}
+    async def f():
+        async with httpx.AsyncClient(timeout=25, headers={"Authorization": "Bearer " + tok}) as c:
+            r = await c.get("https://api.cloudflare.com/client/v4/radar/annotations/outages",
+                            params={"location": "US", "dateRange": "7d", "limit": 30})
+            if r.status_code != 200: raise Exception("HTTP " + str(r.status_code))
+            an = (r.json().get("result") or {}).get("annotations", [])
+        out = []
+        for a in an:
+            o = a.get("outage") or {}
+            out.append({"start": a.get("startDate"), "end": a.get("endDate"), "desc": (a.get("description") or "")[:200],
+                        "cause": o.get("outageCause"), "type": o.get("outageType"),
+                        "asns": [x.get("name") for x in (a.get("asnsDetails") or [])][:3],
+                        "ongoing": not a.get("endDate")})
+        return {"events": out}
+    return await cached("cfradar", 600, f)
+
+# ---------- Carrier traffic from Cloudflare Radar (backup for the measurement feed) ----------
+def radar_ratio(result):
+    ser = None
+    for k, v in (result or {}).items():
+        if k != "meta" and isinstance(v, dict) and v.get("values"): ser = v; break
+    if not ser: return None
+    vals = []
+    for x in ser["values"]:
+        try: vals.append(float(x))
+        except Exception: vals.append(None)
+    n = len(vals)
+    if n < 72: return None
+    cur = [v for v in vals[-3:-1] if v is not None]          # skip the newest, partly filled hour
+    if not cur: return None
+    base = []
+    for d in range(1, 7):                                      # same hours on the previous days
+        w = [v for v in vals[max(0, n - 3 - 24 * d):n - 1 - 24 * d] if v is not None]
+        if w: base.append(sum(w) / len(w))
+    if len(base) < 3: return None
+    b = _st.median(base)
+    if b <= 0: return None
+    return round((sum(cur) / len(cur)) / b, 3)
+
+@app.get("/api/carrier_radar")
+async def carrier_radar():
+    tok = os.environ.get("CLOUDFLARE_API_TOKEN", "")
+    if not tok:
+        return {"ok": False, "needs_token": True, "error": "CLOUDFLARE_API_TOKEN not set"}
+    async def f():
+        out = []; errs = []
+        async with httpx.AsyncClient(timeout=30, headers={"Authorization": "Bearer " + tok}) as c:
+            for k, (cn, asn) in CARRIERS.items():
+                ratio = None
+                try:
+                    r = await c.get("https://api.cloudflare.com/client/v4/radar/http/timeseries", params={"asn": asn, "dateRange": "7d", "aggInterval": "1h"})
+                    if r.status_code != 200: errs.append(f"{cn}: HTTP {r.status_code}")
+                    else: ratio = radar_ratio(r.json().get("result"))
+                except Exception as e:
+                    errs.append(f"{cn}: {str(e)[:50]}")
+                out.append({"key": k, "name": cn, "asn": asn, "ratio": ratio, "lvl": lvl_ratio(ratio)})
+        if all(x["ratio"] is None for x in out): raise Exception("no Radar data. " + "; ".join(errs)[:100])
+        return {"carriers": out}
+    return await cached("cfcarriers", 600, f)
+
+# ---------- Outage headlines (Google News, second check) ----------
+@app.get("/api/outage_news")
+async def outage_news():
+    async def f():
+        q = '(AT&T OR Verizon OR "T-Mobile" OR "internet" OR "cell service" OR "cellular") (outage OR "service disruption" OR "down for") when:2d'
+        out = []
+        async with httpx.AsyncClient(timeout=25, follow_redirects=True, headers=BROWSER) as c:
+            r = await c.get("https://news.google.com/rss/search", params={"q": q, "hl": "en-US", "gl": "US", "ceid": "US:en"})
+            r.raise_for_status()
+            root = ET.fromstring(r.text)
+            seen = set()
+            for it in root.iter("item"):
+                src = it.find("source")
+                sname = (src.text if src is not None else "") or ""
+                title = (it.findtext("title") or "").strip()
+                if sname and title.endswith(" - " + sname): title = title[: -len(sname) - 3]
+                if not re.search(r"outage|disruption|down|offline|no service", title, re.I): continue
+                k = title.lower()[:60]
+                if k in seen: continue
+                seen.add(k)
+                out.append({"title": title, "link": (it.findtext("link") or "").strip(), "source": sname, "date": (it.findtext("pubDate") or "").strip()})
+                if len(out) >= 10: break
+        return {"items": out}
+    return await cached("outnews", 600, f)
+
+# ---------- National alerts: DHS NTAS + FEMA IPAWS ----------
+IPAWS_NAMES = {"EAN": "Emergency Action Notification (national)", "NPT": "National Periodic Test", "NIC": "National Information Center",
+    "CEM": "Civil Emergency Message", "NUW": "Nuclear Power Plant Warning", "RHW": "Radiological Hazard Warning", "SPW": "Shelter in Place Warning",
+    "EVI": "Evacuation Immediate", "LAE": "Local Area Emergency", "LEW": "Law Enforcement Warning", "HMW": "Hazardous Materials Warning",
+    "DMO": "Practice/Demo Warning", "RWT": "Required Weekly Test", "RMT": "Required Monthly Test", "ADR": "Administrative Message"}
+async def natalerts_fetch():
+    out = {"ntas": None, "ntas_detail": "", "ipaws": [], "ipaws_ok": False}
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True, headers=BROWSER) as c:
+        try:
+            r = await c.get("https://www.dhs.gov/national-terrorism-advisory-system")
+            t = re.sub(r"<[^>]+>", " ", r.text); t = re.sub(r"\s+", " ", t)
+            i = t.find("Current Advisories"); seg = t[i:i + 700] if i >= 0 else ""
+            if re.search(r"no current advisor", seg, re.I): out["ntas"] = "NONE"
+            elif re.search(r"imminent", seg, re.I): out["ntas"] = "IMMINENT"; out["ntas_detail"] = seg[:200]
+            elif re.search(r"elevated", seg, re.I): out["ntas"] = "ELEVATED"; out["ntas_detail"] = seg[:200]
+            elif re.search(r"bulletin|alert", seg, re.I): out["ntas"] = "BULLETIN"; out["ntas_detail"] = seg[:200]
+        except Exception:
+            pass
+        try:
+            r = await c.get("https://apps.fema.gov/IPAWSOPEN_EAS_SERVICE/rest/feed")
+            r.raise_for_status()
+            root = ET.fromstring(r.text); ns = "{http://www.w3.org/2005/Atom}"
+            cut = datetime.now(timezone.utc) - timedelta(hours=24)
+            for e in root.iter(ns + "entry"):
+                ev = next((x.get("term") for x in e.findall(ns + "category") if x.get("label") == "event"), "")
+                fips = [x.get("term") for x in e.findall(ns + "category") if x.get("label") == "statefips"]
+                up = e.findtext(ns + "updated") or ""
+                try:
+                    if datetime.fromisoformat(up.replace("Z", "+00:00")) < cut: continue
+                except Exception:
+                    pass
+                out["ipaws"].append({"event": ev, "name": IPAWS_NAMES.get(ev, ev), "states": fips, "time": up})
+            out["ipaws_ok"] = True
+        except Exception:
+            pass
+    return out
+
+@app.get("/api/natalerts")
+async def natalerts():
+    return await cached("natalerts", 300, natalerts_fetch)
+
+# ---------- OUTLOOK: 7-day risk of long regional outages ----------
+OL_REGIONS = {
+    "east": {"name": "Eastern Interconnect", "states": None, "K": 700,
+        "pts": [("New York", 40.71, -74.01), ("Boston", 42.36, -71.06), ("Philadelphia", 39.95, -75.17), ("Washington DC", 38.91, -77.04), ("Atlanta", 33.75, -84.39),
+                ("Charlotte", 35.23, -80.84), ("Miami", 25.76, -80.19), ("Chicago", 41.88, -87.63), ("Nashville", 36.16, -86.78), ("Cleveland", 41.50, -81.69), ("St. Louis", 38.63, -90.20), ("Minneapolis", 44.98, -93.27)]},
+    "west": {"name": "Western Interconnect", "states": None, "K": 300,
+        "pts": [("Seattle", 47.61, -122.33), ("Portland", 45.52, -122.68), ("San Francisco", 37.77, -122.42), ("Los Angeles", 34.05, -118.24), ("Phoenix", 33.45, -112.07), ("Salt Lake City", 40.76, -111.89), ("Denver", 39.74, -104.99), ("Las Vegas", 36.17, -115.14)]},
+    "texas": {"name": "Texas (ERCOT)", "states": ["TX"], "K": 220,
+        "pts": [("Houston", 29.76, -95.37), ("Dallas", 32.78, -96.80), ("Austin", 30.27, -97.74), ("San Antonio", 29.42, -98.49)]},
+    "kansas": {"name": "Kansas and neighbors (Derby)", "states": ["KS", "OK", "MO", "NE", "AR", "CO"], "K": 160,
+        "pts": [("Wichita", 37.69, -97.34), ("Topeka", 39.05, -95.68), ("Kansas City", 39.10, -94.58), ("Oklahoma City", 35.47, -97.52)]},
+}
+# alert event: (weight, hazard class)
+OL_EVENTS = {"Ice Storm Warning": (5, "winter"), "Blizzard Warning": (4, "winter"), "Extreme Cold Warning": (3, "winter"), "Winter Storm Warning": (3, "winter"),
+    "Winter Storm Watch": (2, "winter"), "Extreme Cold Watch": (2, "winter"), "Wind Chill Warning": (2, "winter"), "Ice Storm Watch": (3, "winter"),
+    "Hurricane Warning": (5, "tropical"), "Hurricane Watch": (4, "tropical"), "Storm Surge Warning": (4, "tropical"), "Tropical Storm Warning": (3, "tropical"), "Tropical Storm Watch": (2, "tropical"),
+    "Excessive Heat Warning": (3, "heat"), "Extreme Heat Warning": (3, "heat"), "Excessive Heat Watch": (2, "heat"), "Extreme Heat Watch": (2, "heat"),
+    "High Wind Warning": (2, "wind"), "Extreme Wind Warning": (4, "wind"), "High Wind Watch": (1, "wind"), "Tornado Warning": (1.5, "wind"), "Severe Thunderstorm Warning": (0.5, "wind"), "Red Flag Warning": (1, "wind")}
+OL_CLASSES = {"winter": "Winter storm, ice or deep cold", "heat": "Extreme heat and peak demand", "tropical": "Hurricane or tropical storm", "wind": "Damaging wind, derecho or tornado outbreak"}
+
+def ol_period_score(p):
+    t = (p.get("detailedForecast") or "").lower(); name = p.get("name", "")
+    try: tmp = float(p.get("temperature"))
+    except Exception: tmp = None
+    if p.get("temperatureUnit") == "C" and tmp is not None: tmp = tmp * 9 / 5 + 32
+    day = p.get("isDaytime", True)
+    sc = {}
+    if re.search(r"freezing rain|ice storm|sleet|glaze|ice accumulation", t): sc["winter"] = max(sc.get("winter", 0), 3.5)
+    if re.search(r"blizzard|heavy snow|winter storm|snow accumulation of (\d+ to )?([6-9]|\d\d)", t): sc["winter"] = max(sc.get("winter", 0), 3)
+    if tmp is not None and not day:
+        if tmp <= 0: sc["winter"] = max(sc.get("winter", 0), 3)
+        elif tmp <= 10: sc["winter"] = max(sc.get("winter", 0), 2)
+        elif tmp <= 18: sc["winter"] = max(sc.get("winter", 0), 1)
+    if tmp is not None and day:
+        if tmp >= 105: sc["heat"] = 3
+        elif tmp >= 100: sc["heat"] = 1.5
+    if "hurricane" in t: sc["tropical"] = 5
+    elif "tropical storm" in t: sc["tropical"] = 3
+    if re.search(r"damaging wind|high wind|wind gusts as high as (4\d|5\d|6\d|7\d)|derecho", t): sc["wind"] = 2
+    if re.search(r"tornado|severe thunderstorm", t): sc["wind"] = max(sc.get("wind", 0), 1)
+    return sc
+
+async def ol_forecasts():
+    sem = asyncio.Semaphore(6); res = {}
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True, headers={"User-Agent": "oisac-monitor (gotwilliam@gmail.com)", "Accept": "application/geo+json"}) as c:
+        async def one(rk, nm, la, lo):
+            async with sem:
+                for _ in range(2):
+                    try:
+                        p = (await c.get(f"https://api.weather.gov/points/{la},{lo}")).json()["properties"]["forecast"]
+                        per = (await c.get(p)).json()["properties"]["periods"][:14]
+                        res[(rk, nm)] = per; return
+                    except Exception:
+                        await asyncio.sleep(1)
+        await asyncio.gather(*[one(rk, nm, la, lo) for rk, r in OL_REGIONS.items() for (nm, la, lo) in r["pts"]])
+    return res
+
+async def outlook_fetch():
+    # 1) active NWS alerts by region and hazard class
+    async with httpx.AsyncClient(timeout=40, follow_redirects=True, headers={"User-Agent": "oisac-monitor (gotwilliam@gmail.com)"}) as c:
+        al = (await c.get("https://api.weather.gov/alerts/active", params={"status": "actual", "message_type": "alert,update"})).json().get("features", [])
+    stset = {v[0] for v in STATES.values()}
+    wx = {rk: {"winter": 0.0, "heat": 0.0, "tropical": 0.0, "wind": 0.0, "events": {}} for rk in OL_REGIONS}
+    def regs_of(st):
+        out = []
+        g = grid_of(st)
+        if g in ("east", "west", "texas"): out.append(g)
+        if st in OL_REGIONS["kansas"]["states"]: out.append("kansas")
+        return out
+    for f in al:
+        p = f.get("properties", {}); ev = p.get("event", "")
+        if ev not in OL_EVENTS: continue
+        w, cl = OL_EVENTS[ev]
+        zones = [u for u in ((p.get("geocode") or {}).get("UGC") or []) if u[:2] in stset]
+        for u in zones:
+            for rk in regs_of(u[:2]):
+                wx[rk][cl] += w; wx[rk]["events"][ev] = wx[rk]["events"].get(ev, 0) + 1
+    # 2) forecast scan
+    fc = await ol_forecasts()
+    fr = {rk: {"anchors": [], "drivers": [], "cls": {k: 0.0 for k in OL_CLASSES}, "lead": {}} for rk in OL_REGIONS}
+    now_dt = datetime.now(timezone.utc)
+    for (rk, nm), per in fc.items():
+        best = 0.0; days = {}; topcl = None; topday = None
+        for i, p in enumerate(per):
+            sc = ol_period_score(p)
+            for cl, v in sc.items():
+                fr[rk]["cls"][cl] = max(fr[rk]["cls"][cl], min(v, 5) / 5)
+                if v >= 2:
+                    try:
+                        hrs = max(0.0, (datetime.fromisoformat(p["startTime"]).astimezone(timezone.utc) - now_dt).total_seconds() / 3600)
+                        cur = fr[rk]["lead"].get(cl)
+                        if cur is None or hrs < cur["hours"]: fr[rk]["lead"][cl] = {"hours": round(hrs, 1), "where": nm, "when": p.get("name")}
+                    except Exception: pass
+                if v >= 2: days.setdefault(i // 2, set()).add(cl)
+                if v > best: best, topcl, topday = v, cl, p.get("name")
+        risk = min(1.0, (best + 0.75 * max(0, len(days) - 1)) / 6)
+        fr[rk]["anchors"].append(risk)
+        if best >= 2: fr[rk]["drivers"].append({"city": nm, "hazard": OL_CLASSES.get(topcl, topcl), "when": topday, "days": len(days), "score": round(best, 1)})
+    # 3) grid stress from current watch tripwires
+    tl = {t["key"]: t["lvl"] for t in WATCH.get("trips", [])}
+    gl = {"east": max(tl.get("east_pct", 0), tl.get("east_states", 0), tl.get("east_cascade", 0)),
+          "west": max(tl.get("west_pct", 0), tl.get("west_states", 0), tl.get("west_cascade", 0)),
+          "texas": max(tl.get("tx_pct", 0), tl.get("tx_head", 0), tl.get("tx_freq", 0)),
+          "kansas": max(tl.get("ks_pct", 0), tl.get("sedg", 0), tl.get("region_states", 0))}
+    # 4) cyber tempo (national)
+    cy_f = []; cy = 0
+    try:
+        k = await kev(); items = k.get("items", [])
+        ENERGY = ("siemens", "schneider", "rockwell", "ge ", "general electric", "abb", "hitachi", "honeywell", "mitsubishi", "emerson", "yokogawa", "inductive", "moxa", "sel ", "schweitzer", "advantech", "delta")
+        ev = [x for x in items if any(e in (x["vendor"] or "").lower() + " " for e in ENERGY)]
+        if ev: cy += min(30, 10 * len(ev)); cy_f.append(f"{len(ev)} recently exploited flaws in industrial-control vendors: " + ", ".join(sorted({x['vendor'] for x in ev})))
+        if k.get("last7", 0): cy += min(15, k["last7"] // 4); cy_f.append(f"{k['last7']} newly exploited vulnerabilities added by CISA in 7 days")
+        if k.get("ransom7", 0): cy += min(10, 3 * k["ransom7"]); cy_f.append(f"{k['ransom7']} tied to ransomware")
+    except Exception:
+        pass
+    try:
+        ic = await ics(); n = len(ic.get("items", []))
+        if n: cy += min(10, n); cy_f.append(f"{n} recent CISA industrial-control advisories")
+    except Exception:
+        pass
+    try:
+        nd = (await natalerts()); nt = nd.get("ntas")
+        if nt in ("ELEVATED", "BULLETIN"): cy += 30; cy_f.append("DHS NTAS advisory in force")
+        elif nt == "IMMINENT": cy += 60; cy_f.append("DHS NTAS imminent threat advisory")
+        else: cy_f.append("DHS NTAS: no current advisory")
+    except Exception:
+        pass
+    cy += 15; cy_f.append("Analyst setting: +15 while the Iran conflict and Strait of Hormuz disruption continue (edit in server.py)")
+    cy_base = min(100, cy)
+    AI_UPLIFT = 20  # analyst setting: AI shortens attack preparation from weeks or months to minutes or hours
+    cy = min(100, cy + AI_UPLIFT)
+    cy_f.append(f"Analyst setting: +{AI_UPLIFT} for AI-enabled attacks (edit AI_UPLIFT in server.py)")
+    # 5) combine
+    out = {}
+    for rk, r in OL_REGIONS.items():
+        w = wx[rk]
+        cls_now = {k: round(100 * (1 - math.exp(-w[k] / r["K"])), 1) for k in OL_CLASSES}
+        an = fr[rk]["anchors"]
+        fidx = round(100 * (0.6 * (sum(an) / len(an)) + 0.4 * max(an)), 1) if an else None
+        wnow = max(cls_now.values())
+        weather = max(wnow, fidx or 0)
+        gs = [0, 25, 60, 100][gl[rk]]
+        score = 0.50 * weather + 0.30 * gs + 0.20 * cy
+        if weather >= 50 and gs >= 25: score += 15
+        score = round(min(100, score), 1)
+        band = "LOW" if score < 20 else "GUARDED" if score < 40 else "ELEVATED" if score < 60 else "HIGH" if score < 80 else "SEVERE"
+        out[rk] = {"name": r["name"], "score": score, "band": band, "weather_now": round(wnow, 1), "weather_forecast": fidx, "grid_stress": gs, "cyber": cy,
+                   "classes_now": cls_now, "classes_forecast": {k: round(v * 100) for k, v in fr[rk]["cls"].items()},
+                   "events": dict(sorted(wx[rk]["events"].items(), key=lambda x: -x[1])[:6]), "drivers": sorted(fr[rk]["drivers"], key=lambda d: -d["score"])[:5],
+                   "anchors": len(an), "anchors_expected": len(r["pts"]), "lead": fr[rk]["lead"]}
+    return {"regions": out, "cyber": {"index": cy, "base": cy_base, "ai_uplift": AI_UPLIFT, "factors": cy_f}, "alerts_scanned": len(al), "forecast_points": len(fc)}
+
+@app.get("/api/outlook")
+async def outlook():
+    return await cached("outlook", 3600, outlook_fetch)
+
+# ---------- SHTF watch ----------
+HIST = deque(maxlen=96)   # 8 hours of 5-minute samples
+WATCH = {"trips": [], "level": 0, "updated": None, "sent": 0, "notes": []}
+SENT = {}      # tripwire key -> (level, time)
+DAY = {"d": "", "n": 0}
+LVN = ["NORMAL", "WATCH", "WARNING", "SHTF"]
+CFG = lambda k, d: type(d)(_os.environ.get(k, d))
+
+def bump(v, lo, mid, hi):
+    return 3 if v >= hi else 2 if v >= mid else 1 if v >= lo else 0
+
+async def compute_watch():
+    trips = []
+    def T(key, domain, name, lvl, detail):
+        trips.append({"key": key, "domain": domain, "name": name, "lvl": lvl, "detail": detail})
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers=UA) as c:
+        st = (await c.get("https://poweroutmap.com/api/v1/outages/states")).json()["data"]
+        S = {x["state"]: x for x in st}
+        sedg = None
+        try:
+            cs = (await c.get("https://poweroutmap.com/api/v1/outages/counties", params={"limit": 500, "state": "KS"})).json().get("data", [])
+            sedg = next((x for x in cs if x["fips"] == "20173"), None)
+        except Exception:
+            pass
+        wx = []
+        try:
+            wx = (await c.get("https://api.weather.gov/alerts/active", params={"point": "37.5455,-97.2689"}, headers={"User-Agent": "oisac-monitor"})).json().get("features", [])
+        except Exception:
+            pass
+    agg = {g: {"out": 0, "tot": 0, "n3": 0, "states": []} for g in ("east", "west", "texas", "other")}
+    for s, x in S.items():
+        a = agg[grid_of(s)]; a["out"] += x["customers_out"]; a["tot"] += x["customers"]
+        if x["share_out"] >= .03: a["n3"] += 1; a["states"].append(s)
+    if not HIST or time.time() - HIST[-1]["t"] > 120:
+        HIST.append({"t": int(time.time()), **{g: agg[g]["out"] for g in agg}})
+    def growth(g, mins):
+        cut = time.time() - mins * 60
+        old = [h for h in HIST if h["t"] <= cut + 150]
+        return agg[g]["out"] - old[-1][g] if old else 0
+    for g, label in (("east", "Eastern Interconnect"), ("west", "Western Interconnect")):
+        a = agg[g]; pct = a["out"] / a["tot"] * 100 if a["tot"] else 0
+        T(g + "_pct", "power", f"{label}: share of customers without power", bump(pct, 1.5, 3, 6), f"{pct:.2f}% ({a['out']:,} of {a['tot']:,} customers)")
+        T(g + "_states", "power", f"{label}: states with 3%+ out", bump(a["n3"], 2, 3, 6), f"{a['n3']} states" + (": " + ", ".join(a["states"]) if a["states"] else ""))
+        gr = growth(g, 30)
+        T(g + "_cascade", "cascade", f"{label}: outage growth in 30 minutes (cascade signature)", bump(gr, 150000, 400000, 1500000), f"{gr:+,} customers in the last 30 minutes" if len(HIST) > 3 else "building history (needs about 30 minutes of samples)")
+    try:
+        gd = await grid()
+        tx = gd.get("texas") or {}
+        if tx.get("demand") and tx.get("capacity"):
+            head = (tx["capacity"] - tx["demand"]) / tx["capacity"] * 100
+            T("tx_head", "power", "Texas (ERCOT): reserve headroom", 3 if head < 3 else 2 if head < 8 else 1 if head < 15 else 0, f"{head:.0f}% headroom, frequency {tx.get('freq')} Hz")
+            try:
+                fq = float(tx.get("freq"))
+                T("tx_freq", "cascade", "Texas (ERCOT): grid frequency", 3 if abs(fq - 60) >= .5 else 2 if abs(fq - 60) >= .2 else 1 if abs(fq - 60) >= .1 else 0, f"{fq} Hz (normal is 60.00)")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    tx = agg["texas"]; tp = tx["out"] / tx["tot"] * 100 if tx["tot"] else 0
+    T("tx_pct", "power", "Texas: customers without power", bump(tp, 1.5, 3, 6), f"{tp:.2f}% ({tx['out']:,})")
+    ks = S.get("KS")
+    if ks:
+        T("ks_pct", "home", "Kansas: customers without power", bump(ks["share_out"] * 100, 2, 5, 15), f"{ks['share_out']*100:.2f}% ({ks['customers_out']:,})")
+    if sedg:
+        T("sedg", "home", "Sedgwick County (Derby): customers without power", bump(sedg["share_out"] * 100, 5, 15, 40), f"{sedg['share_out']*100:.2f}% ({sedg['customers_out']:,})")
+    nb = [S[s] for s in ("KS", "OK", "MO", "NE", "AR", "CO") if s in S]
+    n3 = sum(1 for x in nb if x["share_out"] >= .03)
+    T("region_states", "home", "Kansas and neighbors (OK MO NE AR CO): states with 3%+ out", 3 if n3 >= 4 else 2 if n3 >= 2 else 1 if n3 >= 1 else 0, f"{n3} of {len(nb)} states")
+    sev = 0; hl = []
+    for f in wx:
+        p = f.get("properties", {}); ev = p.get("event", ""); sv = p.get("severity", "")
+        lv = 2 if sv == "Extreme" or ev in ("Tornado Warning", "Ice Storm Warning", "Blizzard Warning", "Extreme Cold Warning") else 1 if sv in ("Severe",) or "Warning" in ev else 0
+        if lv: hl.append(ev)
+        sev = max(sev, lv)
+    T("wx", "home", "Derby, KS: severe weather alerts (NWS)", sev, ", ".join(sorted(set(hl))) or "no warnings")
+    try:
+        if "conn" in _cache: cn = _cache["conn"][1]
+        else:
+            asyncio.create_task(connectivity()); cn = {"ok": False}
+        if cn.get("ok"):
+            ksn = next((s for s in cn["states"] if s["st"] == "KS"), None)
+            if ksn and ksn["net"] is not None:
+                T("ks_net", "connectivity", "Kansas internet reachability vs 7-day normal", ksn["lvl"], f"{ksn['net']*100:.0f}% of normal")
+            for cr in cn["carriers"]:
+                if cr["national"] is not None:
+                    T("cell_" + cr["key"], "connectivity", f"{cr['name']} network reachability (national)", cr["lvl"], f"{cr['national']*100:.0f}% of normal")
+            bad = sum(1 for s in cn["states"] if s["lvl"] >= 2)
+            T("net_states", "connectivity", "States with major internet loss", 3 if bad >= 8 else 2 if bad >= 3 else 1 if bad >= 1 else 0, f"{bad} states below 75% of normal")
+    except Exception:
+        pass
+    # national alerts (DHS NTAS + FEMA IPAWS)
+    try:
+        na = await natalerts()
+        if na.get("ok", True) and isinstance(na, dict):
+            nd = na.get("data", na)
+            nt = nd.get("ntas")
+            T("ntas", "national", "DHS National Terrorism Advisory System (NTAS)", 3 if nt == "IMMINENT" else 2 if nt in ("ELEVATED", "BULLETIN") else 0,
+              {"NONE": "no current advisory", None: "status could not be read"}.get(nt, (nt or "") + " " + nd.get("ntas_detail", "")[:120]))
+            if nd.get("ipaws_ok"):
+                ip = nd["ipaws"]
+                ean = [x for x in ip if x["event"] == "EAN"]
+                haz = [x for x in ip if x["event"] in ("NUW", "RHW", "CEM")]
+                T("ipaws_ean", "national", "FEMA IPAWS: Emergency Action Notification (national alert)", 3 if ean else 0,
+                  f"{len(ean)} in last 24 h" if ean else "none in last 24 h")
+                T("ipaws_haz", "national", "FEMA IPAWS: nuclear, radiological or civil emergency alerts", 2 if haz else 0,
+                  ", ".join(sorted({x["name"] for x in haz})) if haz else "none in last 24 h")
+                real = [x for x in ip if x["event"] not in ("RWT", "RMT", "DMO", "NPT", "NIC", "ADR")]
+                T("ipaws_all", "national", "FEMA IPAWS: all non-test alerts, last 24 h", 0, f"{len(real)} alerts (tests excluded)")
+    except Exception:
+        pass
+    # composite
+    # internet/cell tripwires are display-only: they never move the overall level or send alerts
+    ct = [t for t in trips if t["domain"] != "connectivity"]
+    mx = max([t["lvl"] for t in ct] or [0])
+    doms = {t["domain"] for t in ct if t["lvl"] >= 2}
+    comp = 3 if mx >= 3 else 2 if mx >= 2 else max(mx, 1 if len([t for t in ct if t["lvl"] >= 1]) >= 3 else mx)
+    if len(doms) >= 3: comp = max(comp, 3)
+    elif len(doms) >= 2: comp = max(comp, 2)
+    return trips, comp
+
+async def ntfy(title, body, prio=3, tags="warning"):
+    topic = _os.environ.get("NTFY_TOPIC", "").strip()
+    if not topic: return False
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.post("https://ntfy.sh/" + topic, content=body.encode("utf-8"), headers={"Title": title, "Priority": str(prio), "Tags": tags})
+            return r.status_code < 300
+    except Exception:
+        return False
+
+_WLOCK = asyncio.Lock()
+async def watch_once():
+    async with _WLOCK:
+        trips, comp = await compute_watch()
+        prev = WATCH["level"]
+        WATCH.update({"trips": trips, "level": comp, "updated": datetime.now(timezone.utc).isoformat()})
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if DAY["d"] != today: DAY.update({"d": today, "n": 0})
+        cap = CFG("ALERT_DAILY_CAP", 10)
+        fired = []
+        minl = CFG("ALERT_MIN_LEVEL", 3)   # default: phone alert only for a major failure (SHTF level)
+        for t in [x for x in trips if x["domain"] != "connectivity"]:
+            if t["lvl"] < 2: SENT.pop(t["key"], None); continue
+            last = SENT.get(t["key"])
+            if last and last[0] >= t["lvl"] and time.time() - last[1] < 10800: continue
+            SENT[t["key"]] = (t["lvl"], time.time()); fired.append(t)
+        if comp >= minl and (fired or comp > prev):
+            if DAY["n"] < cap or comp >= 3:
+                lines = [f"{LVN[t['lvl']]}: {t['name']} - {t['detail']}" for t in sorted(fired or [x for x in trips if x["lvl"] >= 2 and x["domain"] != "connectivity"], key=lambda x: -x["lvl"])[:6]]
+                ok = await ntfy(f"OISAC {LVN[comp]}", "\n".join(lines) or "Level rose", 5 if comp >= 3 else 4, "rotating_light" if comp >= 3 else "warning")
+                if ok: DAY["n"] += 1; WATCH["sent"] += 1
+        elif comp == 0 and prev >= minl:
+            if await ntfy("OISAC back to NORMAL", "All tripwires have cleared.", 3, "white_check_mark"): WATCH["sent"] += 1
+
+async def watch_loop():
+    await asyncio.sleep(15)
+    while True:
+        try: await watch_once()
+        except Exception as e: WATCH["notes"] = [str(e)[:120]]
+        try: await outlook()
+        except Exception: pass
+        try: await fortress_alert()
+        except Exception: pass
+        await asyncio.sleep(300)
+
+
+# ---------- FORTRESS America tracker ----------
+OFFICIAL = ("war.gov", "defense.gov", "media.defense.gov", "whitehouse.gov", "army.mil", "af.mil", "navy.mil", "dvidshub.net")
+def _is_official(u):
+    h = u.split("//")[-1].split("/")[0].lower()
+    return h.endswith(".gov") or h.endswith(".mil") or any(h.endswith(d) for d in OFFICIAL)
+FORT_SEEN = {"init": False, "links": set()}
+async def fortress_items():
+    q = '"FORTRESS America" OR "Next Great American Base" OR "FORTRESS America Program Office"'
+    out = []
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True, headers=BROWSER) as c:
+        r = await c.get("https://news.google.com/rss/search", params={"q": q + " when:30d", "hl": "en-US", "gl": "US", "ceid": "US:en"})
+        r.raise_for_status()
+        root = ET.fromstring(r.text)
+        for it in root.iter("item"):
+            src = it.find("source")
+            sname = (src.text if src is not None else "") or ""
+            surl = (src.get("url") if src is not None else "") or ""
+            title = (it.findtext("title") or "").strip()
+            if sname and title.endswith(" - " + sname): title = title[: -len(sname) - 3]
+            if not re.search(r"fortress|next great american base", title, re.I): continue
+            out.append({"title": title, "link": (it.findtext("link") or "").strip(), "date": (it.findtext("pubDate") or "").strip(),
+                        "source": sname, "official": _is_official(surl)})
+            if len(out) >= 25: break
+    return out
+
+@app.get("/api/fortress")
+async def fortress():
+    async def f():
+        return {"items": await fortress_items()}
+    return await cached("fortress", 1800, f)
+
+async def fortress_alert():
+    d = await fortress()
+    if not d.get("ok") or _os.environ.get("FORTRESS_ALERTS","").lower() not in ("1","yes","true","on"): return
+    links = {x["link"] for x in d["items"] if x["official"]}
+    if FORT_SEEN["init"]:
+        new = [x for x in d["items"] if x["official"] and x["link"] not in FORT_SEEN["links"]]
+        for x in new[:2]:
+            await ntfy("OISAC FORTRESS update", f"{x['title']} ({x['source']})", 3, "shield")
+    FORT_SEEN["links"] |= links; FORT_SEEN["init"] = True
+
+@app.on_event("startup")
+async def _start_watch():
+    asyncio.create_task(watch_loop())
+
+@app.get("/api/watch")
+async def watch():
+    if not WATCH["updated"]:
+        try: await watch_once()
+        except Exception as e: return {"ok": False, "error": str(e)[:120]}
+    return {"ok": True, "level": WATCH["level"], "label": LVN[WATCH["level"]], "trips": WATCH["trips"], "updated": WATCH["updated"],
+            "alerts_on": bool(_os.environ.get("NTFY_TOPIC", "").strip()), "sent_total": WATCH["sent"], "sent_today": DAY["n"], "cap": CFG("ALERT_DAILY_CAP", 10),
+            "history": [{"t": h["t"], "east": h["east"], "west": h["west"], "texas": h["texas"]} for h in HIST]}
+
+_TEST = {"t": 0}
+@app.get("/api/watch/test")
+async def watch_test():
+    if time.time() - _TEST["t"] < 60: return {"ok": False, "error": "wait a minute between tests"}
+    _TEST["t"] = time.time()
+    ok = await ntfy("OISAC test alert", "This is a test from your OISAC dashboard. Alerts are working.", 3, "white_check_mark")
+    return {"ok": ok, "error": None if ok else "NTFY_TOPIC is not set or ntfy.sh could not be reached"}
+
+# ---------- Login (HTTP Basic) + no search-engine indexing ----------
+import base64 as _b64, hmac as _hm, os as _o2
+from starlette.responses import Response as _Resp, PlainTextResponse as _Plain
+_FAILS = {}
+@app.middleware("http")
+async def _gate(request, call_next):
+    path = request.url.path
+    if path == "/robots.txt":
+        return _Plain("User-agent: *\nDisallow: /\n", headers={"X-Robots-Tag": "noindex, nofollow"})
+    user = _o2.environ.get("DASH_USER", ""); pw = _o2.environ.get("DASH_PASS", "")
+    creds = [(user, pw)] if user and pw else []
+    for _n in range(2, 10):
+        _u = _o2.environ.get(f"DASH_USER{_n}", ""); _p = _o2.environ.get(f"DASH_PASS{_n}", "")
+        if _u and _p: creds.append((_u, _p))
+    resp = None
+    if creds:
+        ua = request.headers.get("user-agent", "")
+        # Render's health check (no browser user agent) may read the bare index page only
+        if path == "/" and "Mozilla" not in ua:
+            pass
+        else:
+            ip = (request.headers.get("x-forwarded-for", "") or (request.client.host if request.client else "")).split(",")[0].strip()
+            f = _FAILS.get(ip, (0, 0))
+            ok = False
+            if f[0] >= 8 and time.time() - f[1] < 900:
+                return _Plain("Too many attempts. Try again in 15 minutes.", status_code=429)
+            h = request.headers.get("authorization", "")
+            if h.lower().startswith("basic "):
+                try:
+                    u, _, p = _b64.b64decode(h[6:]).decode("utf-8").partition(":")
+                    for cu, cp in creds:
+                        if _hm.compare_digest(u.encode(), cu.encode()) & _hm.compare_digest(p.encode(), cp.encode()): ok = True
+                except Exception:
+                    ok = False
+            if not ok:
+                if h: _FAILS[ip] = (f[0] + 1 if time.time() - f[1] < 900 else 1, time.time())
+                return _Resp("Login required", status_code=401, headers={"WWW-Authenticate": 'Basic realm="OISAC", charset="UTF-8"', "X-Robots-Tag": "noindex, nofollow"})
+            _FAILS.pop(ip, None)
+    resp = await call_next(request)
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    return resp
+
+app.mount("/", __import__("starlette.staticfiles", fromlist=["StaticFiles"]).StaticFiles(directory="public", html=True), name="static")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
