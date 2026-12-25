@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#02080b">
+<title>OISAC Phone</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#02080b;color:#d6eef2;font:16px/1.4 system-ui,sans-serif;padding:12px 12px 32px;max-width:520px;margin:auto}
+h1{font-size:18px;color:#2bff88;letter-spacing:2px}
+h2{font-size:14px;color:#35e0f0;letter-spacing:1px;margin-bottom:4px}
+.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+button,.btn{background:#07161b;color:#35e0f0;border:1px solid #1d4a55;border-radius:6px;font:inherit;padding:10px 14px;text-decoration:none;display:inline-block}
+.box{border:1px solid #14333b;border-radius:8px;background:#06141a;padding:10px 12px;margin-bottom:10px}
+#level{text-align:center;border-width:2px;padding:16px}
+#level b{display:block;font-size:40px;letter-spacing:3px}
+#crit{background:#3a0b08;border-color:#ff4a3d;color:#ffd6d2}
+.r{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-top:1px solid #10272e}
+.r:first-of-type{border-top:0}
+.r small{display:block;color:#8aa9b0}
+.r em{font-style:normal;font-weight:700;white-space:nowrap}
+small{color:#8aa9b0}
+.hide{display:none}
+.acts{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+</style>
+</head>
+<body>
+<div class="top"><h1>OISAC</h1><button id="go">Refresh</button></div>
+<div class="box" id="level"><small>SHTF WATCH</small><b id="lv">--</b><div id="lvs">Loading</div></div>
+<div class="box hide" id="crit"></div>
+<div id="rows"></div>
+<div class="box" id="al"></div>
+<div class="acts"><a class="btn" href="/">Full dashboard</a><button id="test">Send test alert</button></div>
+<small id="foot">Refreshes every minute while this page is open. Alerts come from the server, so this page does not need to be open for them.</small>
+<script>
+const $=id=>document.getElementById(id);
+const WL=['NORMAL','WATCH','WARNING','SHTF'],WC=['#2bff88','#35e0f0','#ffae2b','#ff4a3d'],GREY='#9aa5ad';
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const get=async u=>{const r=await fetch(u,{cache:'no-store',signal:AbortSignal.timeout(30000)});if(!r.ok)throw 0;return r.json()};
+/* rows that must be present; a missing one is shown as NO DATA, never as normal */
+const NEED={sedg:['home','Sedgwick County (Derby): power'],ks_pct:['home','Kansas: power'],wx:['home','Derby severe weather'],
+ east_pct:['power','Eastern grid: power'],west_pct:['power','Western grid: power'],tx_pct:['power','Texas: power'],
+ ntas:['national','DHS terrorism advisory'],ipaws_ean:['national','National emergency alert']};
+const GROUPS=[['home','HOME: DERBY AND KANSAS'],['cascade','CASCADE SIGNS'],['power','POWER GRIDS'],['national','NATIONAL ALERTS'],['connectivity','INTERNET AND CELL (no phone alerts)']];
+let BUSY=false;
+async function load(){
+ if(BUSY)return;BUSY=true;$('go').textContent='Checking';
+ let w=null,e=null;
+ try{w=await get('/api/watch');if(!w.ok)w=null}catch(x){}
+ try{e=await get('/api/cyber_emergencies');if(!e.ok)e=null}catch(x){}
+ draw(w,e);BUSY=false;$('go').textContent='Refresh';
+}
+function draw(w,e){
+ const home=e&&e.rows.find(x=>x.home&&x.status!=='past'),c=$('crit');
+ c.classList.toggle('hide',!!e&&!home);
+ c.innerHTML=!e?'<small>State emergency list could not be read.</small>':home?`<b>CRITICAL: ${esc(home.state)} cyber disaster emergency</b><br>In force through ${new Date(home.through+'T12:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'})}.`:'';
+ const lv=$('lv'),box=$('level');
+ const age=w&&w.updated?(Date.now()-new Date(w.updated))/60000:null;
+ if(!w||age==null||age>15){
+  lv.textContent='NO DATA';lv.style.color=box.style.borderColor=GREY;
+  $('lvs').textContent=!w?'Cannot reach the server or it has no reading. Do not assume all is well.':'The last server check is stale. Do not assume all is well.';
+  $('rows').innerHTML='';$('al').innerHTML='<small>Alert status unknown.</small>';return}
+ const trips=w.trips.slice();
+ Object.entries(NEED).forEach(([k,[d,n]])=>{if(!trips.some(t=>t.key===k))trips.push({key:k,domain:d,name:n,lvl:0,detail:'not reported',nodata:true})});
+ const gap=trips.filter(t=>t.nodata&&t.domain!=='connectivity').length;
+ lv.textContent=w.label;lv.style.color=box.style.borderColor=WC[w.level];
+ $('lvs').textContent='Checked '+new Date(w.updated).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})+(gap?' · '+gap+' check'+(gap>1?'s':'')+' with no data':'');
+ /* home rows always show; other groups show only problems and gaps */
+ $('rows').innerHTML=GROUPS.map(([d,title])=>{
+  const all=trips.filter(t=>t.domain===d);if(!all.length)return'';
+  const show=d==='home'?all:all.filter(t=>t.lvl>0||t.nodata);
+  return `<div class="box"><h2>${title}</h2>`+(show.length?show.map(t=>{const col=t.nodata?GREY:WC[t.lvl];
+   return `<div class="r"><span>${esc(t.name)}<small>${esc(t.detail)}</small></span><em style="color:${col}">${t.nodata?'NO DATA':WL[t.lvl]}</em></div>`}).join('')
+   :`<div class="r"><span>${all.length} checked</span><em style="color:${WC[0]}">NORMAL</em></div>`)+'</div>'}).join('');
+ $('al').innerHTML=`<h2>PHONE ALERTS</h2><div class="r"><span>Status</span><em style="color:${w.alerts_on?WC[0]:WC[2]}">${w.alerts_on?'ON':'OFF'}</em></div>`
+  +`<small>${w.alerts_on?'Sent only at SHTF level (a major failure).':'Not set up yet: the server has no NTFY_TOPIC.'} The Kansas cyber emergency shows here but does not send an alert.</small>`;
+}
+$('go').onclick=load;
+$('test').onclick=async()=>{if(!confirm('Send a test alert to every phone subscribed?'))return;
+ let r=null;try{r=await get('/api/watch/test')}catch(x){}
+ alert(r&&r.ok?'Sent. Check your phone.':(r&&r.error)||'Could not send the test.')};
+load();setInterval(load,60000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
+</script>
+</body>
+</html>
