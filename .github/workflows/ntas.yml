@@ -1,0 +1,33 @@
+# DHS refuses requests from the dashboard's host, so GitHub collects the advisory feed
+# and saves it on a separate branch (ntas-data) that does not redeploy the site.
+name: DHS advisory copy
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Get the DHS feed
+        run: |
+          mkdir out && cd out
+          curl -sS --fail --location --retry 3 --max-time 30 -A "oisac-monitor (personal dashboard)" \
+            -o feed.xml https://www.dhs.gov/ntas/1.1/feed.xml
+          grep -q "<alerts" feed.xml
+          date -u +%s > fetched.txt
+      - name: Save it to the ntas-data branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          git init -q
+          git checkout -q -b ntas-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add feed.xml fetched.txt
+          git commit -qm "DHS feed copy"
+          git push -qf "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ntas-data
