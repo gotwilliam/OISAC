@@ -1,0 +1,78 @@
+# Watches the dashboard from outside: a phone alert if it stops answering or stops updating.
+# Needs the repository secret NTFY_TOPIC. Remembers what it last said on the monitor-state branch.
+name: Monitor is down
+on:
+  schedule:
+    - cron: "3,18,33,48 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Send a test alert"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency: monitor
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check the site and alert on a change
+        env:
+          SITE: https://oisac-monitor.onrender.com
+          TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TOKEN: ${{ github.token }}
+          TEST: ${{ inputs.test }}
+        run: |
+          set -euo pipefail
+          NTFY="${NTFY_BASE:-https://ntfy.sh}"
+          REMOTE="${REMOTE:-https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git}"
+          WAIT="${WAIT:-60}"
+          if [ -z "$TOPIC" ]; then echo "Add the NTFY_TOPIC repository secret first."; exit 1; fi
+          send() { curl -sS --fail --max-time 30 -H "Title: $1" -H "Priority: $2" -H "Tags: $3" -d "$4" "$NTFY/$TOPIC" >/dev/null; }
+          if [ "$TEST" = "true" ]; then
+            send "OISAC monitor test" 3 white_check_mark "The outside monitor can reach your phone."
+            exit 0
+          fi
+
+          work=$(mktemp -d); cd "$work"
+          git init -q
+          said="up"; at=0
+          if git fetch -q "$REMOTE" monitor-state 2>/dev/null; then
+            read -r said at <<< "$(git show FETCH_HEAD:state.txt)"
+          fi
+
+          # five tries a minute apart, so a normal redeploy does not set it off
+          up=""; code="000"
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o body.txt -w "%{http_code}" --max-time 60 "$SITE/health") || true
+            if [ "$code" = "200" ]; then up=1; break; fi
+            if [ "$i" != "5" ]; then sleep "$WAIT"; fi
+          done
+
+          save() {
+            echo "$1 $(date -u +%s)" > state.txt
+            rm -f body.txt
+            git checkout -q --orphan next
+            git add state.txt
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Monitor: $1"
+            git push -qf "$REMOTE" next:monitor-state
+          }
+
+          now=$(date -u +%s)
+          if [ -z "$up" ]; then
+            why="The dashboard is not answering (code $code)."
+            if grep -q '"ok":false' body.txt 2>/dev/null; then why="The dashboard is up but has stopped updating its readings."; fi
+            echo "$why"
+            # say it once, then remind every 6 hours while it stays down
+            if [ "$said" != "down" ] || [ $((now - at)) -ge 21600 ]; then
+              send "OISAC monitor is DOWN" 4 warning "$why Do not read silence as all clear."
+              save down
+            fi
+          elif [ "$said" = "down" ]; then
+            send "OISAC monitor is back" 3 white_check_mark "The dashboard is answering and updating again."
+            save up
+          else
+            echo "Site is up."
+          fi
